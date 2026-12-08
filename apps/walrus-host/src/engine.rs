@@ -2,18 +2,21 @@
 //! plus swapchain) per monitor, and draws only when something changed.
 //!
 //! Everything here runs on one thread. It sleeps on a [`Waiter`] that the
-//! platform thread and the image loader wake, so a static wallpaper costs
-//! nothing between changes: no timers, no polling.
+//! platform thread and the image loader wake, and, when a scene animates,
+//! until the earliest time any visible output next changes. A static
+//! wallpaper costs nothing between changes: no timers, no polling.
 
 use crate::config::{Config, DEFAULT_FILE, Wallpaper};
-use crate::images::{ImageLoader, ImageSet, ImageState, Need};
+use crate::images::{ImageKind, ImageLoader, ImageRef, ImageSet, ImageState, Need};
+use crate::scenes::{self, LoadedScene};
 use anyhow::Context;
 use crossbeam_channel::Receiver;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use walrus_core::{Affine2, FitMode, MonitorInfo, RectF, fit_source};
+use std::time::{Duration, Instant};
+use walrus_core::{Affine2, FitMode, MonitorInfo, NextChange, RectF, SizeU, fit_source};
 use walrus_platform::wait::Waiter;
 use walrus_platform::{
     Occlusion, OutputWindow, Platform, PlatformCommand, PlatformEvent, PlatformOptions, PowerEvent, SessionEvent, TrayAction, shell,
@@ -22,11 +25,27 @@ use walrus_render::{
     BlendMode, Compositor, DrawItem, FrameSnapshot, Gpu, OutputSurface, PresentOutcome, Quad, QuadSource, SURFACE_VIEW_FORMAT,
     TextureStore, Wrap, present_frames,
 };
+use walrus_scene::CompiledScene;
+use walrus_scene::eval::{CacheScope, Resources, Texture, View, evaluate};
+
+/// Highest frame rate for continuously animating content (the Balanced
+/// performance profile). Lower on monitors with a lower refresh rate.
+const MAX_FPS: f64 = 60.0;
 
 /// Where the host keeps its files.
 #[derive(Clone, Debug)]
 pub struct Paths {
     pub config_file: PathBuf,
+    /// Compiled scene caches.
+    pub scene_cache: PathBuf,
+}
+
+/// Start-up options.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Animate even where windows cover the wallpaper. For measuring
+    /// animation cost on a desktop in use; never needed otherwise.
+    pub ignore_occlusion: bool,
 }
 
 impl Paths {
@@ -70,6 +89,18 @@ struct Output {
     occlusion: Occlusion,
     /// Needs drawing (new window, new size, new image, ...).
     dirty: bool,
+    /// When animated content needs the next frame.
+    next_due: Option<Instant>,
+    /// Identifies this output's cached layers in the compositor.
+    cache_scope: u64,
+}
+
+/// A scene shown on at least one output, with its clock.
+#[derive(Debug)]
+struct SceneRuntime {
+    loaded: LoadedScene,
+    /// Scene time 0.
+    start: Instant,
 }
 
 #[derive(Debug)]
@@ -82,11 +113,20 @@ pub struct Engine {
     loader: ImageLoader,
     images: ImageSet,
     paths: Paths,
+    options: Options,
     config: Config,
     /// The image Windows uses, shown where the config names none.
     windows_wallpaper: Option<PathBuf>,
     outputs: Vec<Output>,
     monitors: Vec<MonitorInfo>,
+    /// Scenes by the path the settings name; `None` if it failed to load.
+    scenes: HashMap<PathBuf, Option<SceneRuntime>>,
+    /// Bumped whenever cached layers may be out of date (images, sizes,
+    /// settings changed).
+    cache_epoch: u64,
+    next_cache_scope: u64,
+    /// Whether the platform currently tracks window visibility.
+    tracking_visibility: bool,
     user_paused: bool,
     display_off: bool,
     session_inactive: bool,
@@ -94,7 +134,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(paths: Paths) -> anyhow::Result<Self> {
+    pub fn new(paths: Paths, options: Options) -> anyhow::Result<Self> {
         let waiter = Waiter::new().context("could not create the wait timer")?;
         let config = load_or_create_config(&paths.config_file);
         let device_lost = Arc::new(AtomicBool::new(false));
@@ -103,8 +143,8 @@ impl Engine {
         let wake = waiter.waker();
         // Visibility tracking stays off: static wallpapers do not need it and
         // it costs wakeups while the user works. Animated content turns it on.
-        let options = PlatformOptions { tray: true, notify: Some(Box::new(move || wake.wake())), track_visibility: false };
-        let (platform, events) = Platform::start(options).context("could not start the platform thread")?;
+        let platform_options = PlatformOptions { tray: true, notify: Some(Box::new(move || wake.wake())), track_visibility: false };
+        let (platform, events) = Platform::start(platform_options).context("could not start the platform thread")?;
         Ok(Self {
             platform: Some(platform),
             events,
@@ -114,10 +154,15 @@ impl Engine {
             loader,
             images: ImageSet::default(),
             paths,
+            options,
             config,
             windows_wallpaper: shell::current_wallpaper(),
             outputs: Vec::new(),
             monitors: Vec::new(),
+            scenes: HashMap::new(),
+            cache_epoch: 0,
+            next_cache_scope: 0,
+            tracking_visibility: false,
             user_paused: false,
             display_off: false,
             session_inactive: false,
@@ -138,15 +183,23 @@ impl Engine {
                 let Some(r) = &mut self.renderer else { break };
                 if self.images.finish(loaded, &r.gpu, &mut r.textures) {
                     // Cheap: only outputs that can draw now actually render.
-                    self.outputs.iter_mut().for_each(|o| o.dirty = true);
+                    self.invalidate_all();
                 }
             }
             if self.quit {
                 break;
             }
+            let now = Instant::now();
+            for o in &mut self.outputs {
+                // Covered outputs skip animation frames; they catch up when uncovered.
+                if o.occlusion == Occlusion::Visible && o.next_due.is_some_and(|due| due <= now) {
+                    o.next_due = None;
+                    o.dirty = true;
+                }
+            }
             self.render();
-            // Static content: nothing to do until the next event.
-            self.waiter.wait_until(None);
+            // Sleeps until the next event, or the next animation frame.
+            self.waiter.wait_until(self.next_deadline());
         }
         tracing::info!("shutting down");
         self.outputs.clear(); // swapchains go before their windows
@@ -160,12 +213,27 @@ impl Engine {
         self.platform.as_ref().expect("platform runs until shutdown")
     }
 
+    /// Redraw everything, and drop cached layers (images or sizes changed).
+    fn invalidate_all(&mut self) {
+        self.cache_epoch += 1;
+        self.outputs.iter_mut().for_each(|o| o.dirty = true);
+    }
+
+    /// The earliest time a visible output needs a frame, if any.
+    fn next_deadline(&self) -> Option<Instant> {
+        if self.user_paused || self.display_off || self.session_inactive {
+            return None;
+        }
+        self.outputs.iter().filter(|o| o.occlusion == Occlusion::Visible).filter_map(|o| o.next_due).min()
+    }
+
     fn handle(&mut self, event: PlatformEvent) {
         match event {
             PlatformEvent::MonitorsChanged(list) => self.monitors_changed(list),
             PlatformEvent::OutputsReady(windows) => self.outputs_ready(windows),
             PlatformEvent::DesktopLost => {
                 tracing::warn!("desktop window lost; recreating outputs");
+                self.cache_epoch += 1;
                 for o in &mut self.outputs {
                     o.surface = None;
                     o.window = None;
@@ -175,9 +243,15 @@ impl Engine {
             PlatformEvent::DesktopUnavailable(reason) => tracing::warn!("desktop not available yet: {reason}"),
             PlatformEvent::Visibility(states) => {
                 for (id, occlusion) in states {
+                    let occlusion = if self.options.ignore_occlusion { Occlusion::Visible } else { occlusion };
                     if let Some(o) = self.outputs.iter_mut().find(|o| o.monitor.id == id) {
                         if o.occlusion != occlusion {
                             tracing::debug!("{}: {occlusion:?}", o.monitor.name);
+                            // Uncovered: animated content has not been drawn
+                            // while hidden, so catch up now.
+                            if occlusion == Occlusion::Visible && o.next_due.is_some() {
+                                o.dirty = true;
+                            }
                         }
                         o.occlusion = occlusion;
                     }
@@ -186,14 +260,14 @@ impl Engine {
             PlatformEvent::Power(p) => match p {
                 PowerEvent::DisplayOff => self.display_off = true,
                 PowerEvent::DisplayOn | PowerEvent::DisplayDimmed => self.display_off = false,
-                PowerEvent::Resumed => self.outputs.iter_mut().for_each(|o| o.dirty = true),
+                PowerEvent::Resumed => self.invalidate_all(),
                 PowerEvent::Suspending | PowerEvent::OnBattery(_) | PowerEvent::BatterySaver(_) => {}
             },
             PlatformEvent::Session(s) => {
                 self.session_inactive = matches!(s, SessionEvent::Locked | SessionEvent::Inactive);
                 if !self.session_inactive {
                     // Cheap insurance: content can be lost across session switches.
-                    self.outputs.iter_mut().for_each(|o| o.dirty = true);
+                    self.invalidate_all();
                 }
             }
             PlatformEvent::Tray(action) => match action {
@@ -201,6 +275,9 @@ impl Engine {
                     self.user_paused = !self.user_paused;
                     tracing::info!("{}", if self.user_paused { "paused" } else { "resumed" });
                     let _ = self.platform().send(PlatformCommand::SetPaused(self.user_paused));
+                    if !self.user_paused {
+                        self.outputs.iter_mut().filter(|o| o.next_due.is_some()).for_each(|o| o.dirty = true);
+                    }
                 }
                 TrayAction::Reload => self.reload_config(),
                 TrayAction::OpenConfigFolder => {
@@ -216,13 +293,19 @@ impl Engine {
 
     fn monitors_changed(&mut self, list: Vec<MonitorInfo>) {
         // Release swapchains of vanished monitors before their windows are destroyed.
+        let mut dropped_scopes = Vec::new();
         self.outputs.retain(|o| {
             let keep = list.iter().any(|m| m.id == o.monitor.id);
             if !keep {
                 tracing::info!("monitor removed: {} ({})", o.monitor.name, o.monitor.id.short_key());
+                dropped_scopes.push(o.cache_scope);
             }
             keep
         });
+        if let Some(r) = &mut self.renderer {
+            dropped_scopes.into_iter().for_each(|s| r.compositor.drop_cache_scope(s));
+        }
+        self.cache_epoch += 1;
         for m in &list {
             match self.outputs.iter_mut().find(|o| o.monitor.id == m.id) {
                 Some(o) => {
@@ -233,10 +316,12 @@ impl Engine {
                 }
                 None => {
                     tracing::info!("monitor added: {} ({})", m.name, m.id.short_key());
+                    self.next_cache_scope += 1;
                     self.outputs.push(Output {
                         monitor: m.clone(),
                         wallpaper: Wallpaper {
                             image: None,
+                            scene: None,
                             fit: FitMode::Cover,
                             focal: Default::default(),
                             scale: 1.0,
@@ -246,6 +331,8 @@ impl Engine {
                         surface: None,
                         occlusion: Occlusion::Visible,
                         dirty: true,
+                        next_due: None,
+                        cache_scope: self.next_cache_scope,
                     });
                 }
             }
@@ -256,6 +343,7 @@ impl Engine {
     }
 
     fn outputs_ready(&mut self, windows: Vec<OutputWindow>) {
+        self.cache_epoch += 1;
         let Some(r) = &self.renderer else { return };
         for o in &mut self.outputs {
             let window = windows.iter().find(|w| w.monitor.id == o.monitor.id);
@@ -295,35 +383,85 @@ impl Engine {
             }
         }
         self.windows_wallpaper = shell::current_wallpaper();
+        // Scenes edited on disk are compiled again; unchanged ones are kept.
+        self.scenes.retain(|_, rt| match rt {
+            Some(rt) => scenes::stamp(&rt.loaded.file).is_ok_and(|s| s == rt.loaded.stamp),
+            None => false,
+        });
         self.apply_config();
+        self.invalidate_all();
     }
 
-    /// Resolves each output's wallpaper and loads the images they need.
+    /// Resolves each output's wallpaper, loads the scenes and images they
+    /// need, and turns window tracking on while anything animates.
     fn apply_config(&mut self) {
         let monitors: Vec<MonitorInfo> = self.outputs.iter().map(|o| o.monitor.clone()).collect();
         for (o, w) in self.outputs.iter_mut().zip(self.config.resolve(&monitors)) {
             if o.wallpaper != w {
                 o.wallpaper = w;
                 o.dirty = true;
+                o.next_due = None;
             }
         }
-        let mut needs: HashMap<PathBuf, Need> = HashMap::new();
+        self.cache_epoch += 1;
+
+        // Scenes: keep the ones still shown, load new ones.
+        self.scenes.retain(|path, _| self.outputs.iter().any(|o| o.wallpaper.scene.as_deref() == Some(path)));
         for o in &self.outputs {
-            if let Some(path) = image_path(&o.wallpaper, &self.windows_wallpaper) {
+            let Some(path) = &o.wallpaper.scene else { continue };
+            if self.scenes.contains_key(path) {
+                continue;
+            }
+            let rt = match scenes::load(path, &self.paths.scene_cache) {
+                Ok(loaded) => Some(SceneRuntime { loaded, start: Instant::now() }),
+                Err(e) => {
+                    tracing::error!("{e:#}");
+                    None
+                }
+            };
+            self.scenes.insert(path.clone(), rt);
+        }
+
+        let mut needs: HashMap<ImageRef, Need> = HashMap::new();
+        let mut add = |image: ImageRef, need: Need| {
+            let entry = needs.entry(image).or_insert(need);
+            *entry = entry.union(need);
+        };
+        for o in &self.outputs {
+            let size = o.monitor.desktop_rect.size();
+            if let Some(scene) = scene_of(&self.scenes, &o.wallpaper) {
+                let view = scene_view(scene, size, &o.wallpaper);
+                let m = view.canvas_to_output.0;
+                let scale = (m.x_axis.x * m.y_axis.y - m.x_axis.y * m.y_axis.x).abs().sqrt();
+                for a in &scene.assets {
+                    let need = a.max_extent.map(|e| SizeU::new((e.x * scale).ceil() as u32, (e.y * scale).ceil() as u32));
+                    add(asset_ref(a), Need(need));
+                }
+            } else if o.wallpaper.scene.is_none()
+                && let Some(path) = image_path(&o.wallpaper, &self.windows_wallpaper)
+            {
                 let need = match o.wallpaper.fit {
-                    FitMode::Cover | FitMode::Contain | FitMode::Fill => Need(Some(o.monitor.desktop_rect.size())),
+                    FitMode::Cover | FitMode::Contain | FitMode::Fill => Need(Some(size)),
                     FitMode::Center | FitMode::Tile => Need(None),
                 };
-                let entry = needs.entry(path.to_owned()).or_insert(need);
-                *entry = entry.union(need);
+                add((path.to_owned(), ImageKind::Still), need);
             }
         }
         if let Some(r) = &mut self.renderer {
             self.images.plan(&needs, &self.loader, &mut r.textures);
         }
+
+        let animating = self.outputs.iter().any(|o| scene_of(&self.scenes, &o.wallpaper).is_some_and(CompiledScene::is_animated));
+        if animating != self.tracking_visibility {
+            self.tracking_visibility = animating;
+            tracing::debug!("window visibility tracking {}", if animating { "on" } else { "off" });
+            let _ = self.platform().send(PlatformCommand::TrackVisibility(animating));
+        }
     }
 
-    /// Draws every output that changed and can be seen.
+    /// Draws every output that changed. Covered outputs are drawn too (once
+    /// per change, so they are right when uncovered); they just do not
+    /// animate.
     fn render(&mut self) {
         if self.display_off || self.session_inactive {
             return;
@@ -333,16 +471,30 @@ impl Engine {
         let mut commands = Vec::new();
         let mut frames = Vec::new();
         let mut drawn = Vec::new();
+        let mut retry = false;
+        let now = Instant::now();
         for (i, o) in self.outputs.iter_mut().enumerate() {
-            if !o.dirty || o.occlusion != Occlusion::Visible {
+            if !o.dirty {
                 continue;
             }
-            let image = match image_path(&o.wallpaper, &self.windows_wallpaper) {
-                Some(p) => match self.images.state(p) {
-                    ImageState::Loading => continue, // draw once it arrives, no flash of background
-                    state => Some(state),
+            let scene = scene_runtime(&self.scenes, &o.wallpaper);
+            let image = match (&o.wallpaper.scene, scene) {
+                (Some(_), Some(rt)) => {
+                    // Draw once every asset is decoded, so the scene does not
+                    // appear piece by piece.
+                    if rt.loaded.scene.assets.iter().any(|a| self.images.is_loading(&asset_ref(a))) {
+                        continue;
+                    }
+                    None
+                }
+                (Some(_), None) => None, // failed to load: background only
+                (None, _) => match image_path(&o.wallpaper, &self.windows_wallpaper) {
+                    Some(p) => match self.images.state(p) {
+                        ImageState::Loading => continue, // draw once it arrives, no flash of background
+                        state => Some(state),
+                    },
+                    None => None,
                 },
-                None => None,
             };
             let Some(surface) = &mut o.surface else { continue };
             let frame = match surface.acquire(&r.gpu) {
@@ -351,14 +503,34 @@ impl Engine {
                     tracing::warn!("{}: swapchain lost; recreating", o.monitor.name);
                     o.surface = None;
                     o.surface = o.window.as_ref().and_then(|w| create_surface(&r.gpu, w, o.monitor.desktop_rect.size()));
+                    retry = o.surface.is_some();
                     continue; // stays dirty; drawn on the next pass
                 }
                 Err(_) => continue,
             };
-            let snapshot = snapshot(surface.size(), &o.wallpaper, image);
+            let snapshot = match scene {
+                Some(rt) => {
+                    let mut view = scene_view(&rt.loaded.scene, surface.size(), &o.wallpaper);
+                    view.cache = Some(CacheScope { scope: o.cache_scope, epoch: self.cache_epoch });
+                    let t = now.saturating_duration_since(rt.start).as_secs_f64();
+                    let resources = HostResources { scene: &rt.loaded.scene, images: &self.images };
+                    let ev = evaluate(&rt.loaded.scene, t, &view, &resources);
+                    o.next_due = match ev.next_change {
+                        NextChange::Never => None,
+                        NextChange::At(t) => Some(rt.start + Duration::from_secs_f64(t.max(0.0))),
+                        NextChange::Continuous => Some(now + frame_interval(&o.monitor)),
+                    };
+                    ev.snapshot
+                }
+                None => snapshot(surface.size(), &o.wallpaper, image),
+            };
             commands.push(r.compositor.encode(&r.gpu.device, &r.gpu.queue, &r.textures, &snapshot, frame.view(), SURFACE_VIEW_FORMAT));
             frames.push(frame);
             drawn.push(i);
+        }
+        if retry {
+            // A recreated surface needs another pass right away.
+            self.waiter.waker().wake();
         }
         if frames.is_empty() {
             return;
@@ -367,11 +539,7 @@ impl Engine {
         for i in drawn {
             let o = &mut self.outputs[i];
             o.dirty = false;
-            tracing::debug!("drew {}", o.monitor.name);
-        }
-        // A lost surface recreated above needs another pass right away.
-        if self.outputs.iter().any(|o| o.dirty && o.surface.is_some() && o.occlusion == Occlusion::Visible) {
-            self.waiter.waker().wake();
+            tracing::trace!("drew {}", o.monitor.name);
         }
     }
 
@@ -382,6 +550,7 @@ impl Engine {
         }
         self.renderer = None;
         self.images = ImageSet::default();
+        self.cache_epoch += 1;
         let renderer = Renderer::new(&self.device_lost, self.waiter.waker())?;
         for o in &mut self.outputs {
             if let Some(w) = &o.window {
@@ -409,6 +578,50 @@ fn image_path<'a>(w: &'a Wallpaper, windows_wallpaper: &'a Option<PathBuf>) -> O
     w.image.as_deref().or(windows_wallpaper.as_deref())
 }
 
+fn scene_runtime<'a>(scenes: &'a HashMap<PathBuf, Option<SceneRuntime>>, w: &Wallpaper) -> Option<&'a SceneRuntime> {
+    scenes.get(w.scene.as_deref()?)?.as_ref()
+}
+
+fn scene_of<'a>(scenes: &'a HashMap<PathBuf, Option<SceneRuntime>>, w: &Wallpaper) -> Option<&'a CompiledScene> {
+    scene_runtime(scenes, w).map(|rt| &rt.loaded.scene)
+}
+
+/// The scene's canvas fitted to an output like a wallpaper image.
+fn scene_view(scene: &CompiledScene, size: SizeU, w: &Wallpaper) -> View {
+    View::fit(scene.canvas, size, w.fit, w.focal)
+}
+
+/// The image file an asset loads, and how.
+fn asset_ref(a: &walrus_scene::compiled::CompiledAsset) -> ImageRef {
+    (PathBuf::from(&a.path), if a.animated { ImageKind::Animated } else { ImageKind::Still })
+}
+
+/// Time between frames of continuous animation on `monitor`.
+fn frame_interval(monitor: &MonitorInfo) -> Duration {
+    let hz = if monitor.refresh_hz.is_finite() && monitor.refresh_hz >= 1.0 { monitor.refresh_hz } else { MAX_FPS };
+    Duration::from_secs_f64(1.0 / hz.min(MAX_FPS))
+}
+
+/// Gives scene evaluation the textures the image set holds.
+struct HostResources<'a> {
+    scene: &'a CompiledScene,
+    images: &'a ImageSet,
+}
+
+impl Resources for HostResources<'_> {
+    fn image(&self, asset: u32) -> Option<Texture> {
+        let a = self.scene.assets.get(asset as usize)?;
+        let (key, size) = self.images.still(Path::new(&a.path))?;
+        Some(Texture { key, source_size: size.as_vec2() })
+    }
+
+    fn animated_frame(&self, asset: u32, time: f64) -> Option<(Texture, NextChange)> {
+        let a = self.scene.assets.get(asset as usize)?;
+        let (key, size, next) = self.images.frame(Path::new(&a.path), time)?;
+        Some((Texture { key, source_size: size.as_vec2() }, next))
+    }
+}
+
 /// The frame for one output: background colour plus the fitted image.
 fn snapshot(size: walrus_core::SizeU, w: &Wallpaper, image: Option<ImageState>) -> FrameSnapshot {
     let mut items = Vec::new();
@@ -423,7 +636,7 @@ fn snapshot(size: walrus_core::SizeU, w: &Wallpaper, image: Option<ImageState>) 
             blend: BlendMode::Normal,
         }));
     }
-    FrameSnapshot { size, clear: w.background, items }
+    FrameSnapshot { size, clear: w.background, items, cache_scope: None }
 }
 
 /// Loads the config file, writing the commented default on first start.
@@ -455,7 +668,7 @@ mod tests {
     use walrus_render::TextureKey;
 
     fn wallpaper(fit: FitMode) -> Wallpaper {
-        Wallpaper { image: None, fit, focal: FocalPoint::CENTER, scale: 1.0, background: Color::WHITE }
+        Wallpaper { image: None, scene: None, fit, focal: FocalPoint::CENTER, scale: 1.0, background: Color::WHITE }
     }
 
     #[test]

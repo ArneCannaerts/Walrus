@@ -1,0 +1,26 @@
+{
+  "format_version": 1,
+  "name": "Keyframes: a square slides, turns and changes colour for 1 s, rests for 1 s, loops",
+  "canvas": { "width": 160, "height": 80, "background": "#102040" },
+  "assets": [{ "id": 1, "path": "checker.png" }],
+  "root": [1, 2, 3],
+  "nodes": [
+    { "id": 1, "transform": { "anchor": [0, 0] }, "opacity": 0.5, "content": { "type": "image", "asset": 1, "size": [160, 80] } },
+    { "id": 2, "transform": { "position": [130, 10], "anchor": [0, 0] }, "content": { "type": "solid", "size": [20, 20], "color": "#ffffff" } },
+    { "id": 3,
+      "transform": {
+        "position": { "keyframes": [
+          { "time": 0, "value": [20, 40] },
+          { "time": 1, "value": [140, 40], "easing": "hold" },
+          { "time": 2, "value": [140, 40] } ], "repeat": "loop" },
+        "rotation": { "keyframes": [
+          { "time": 0, "value": 0, "easing": "ease_in_out" },
+          { "time": 1, "value": 90, "easing": "hold" },
+          { "time": 2, "value": 90 } ], "repeat": "loop" }
+      },
+      "content": { "type": "solid", "size": [24, 24], "color": { "keyframes": [
+          { "time": 0, "value": "#ff0000", "easing": "ease_in_out" },
+          { "time": 1, "value": "#00ffff", "easing": "hold" },
+          { "time": 2, "value": "#00ffff" } ], "repeat": "loop" } } }
+  ]
+}

@@ -15,6 +15,7 @@ serde_json.workspace = true
 workspace = true
 features = [
     "Wdk_System_SystemInformation",
+    "Wdk_System_Threading",
     "Win32_Foundation",
     "Win32_System_Performance",
     "Win32_System_ProcessStatus",

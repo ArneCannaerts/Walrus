@@ -2,9 +2,11 @@
 //!
 //! * [`image`]: decode PNG/JPEG/WebP/GIF/BMP, downscale to the largest size any
 //!   output needs, premultiply in linear light.
+//! * [`animated`]: every frame of a GIF/APNG/WebP animation plus its timing.
 //! * [`video`]: hardware-decoded video through Media Foundation, delivered to
 //!   the renderer as shared GPU textures (no CPU copies).
 
+pub mod animated;
 pub mod image;
 #[cfg(windows)]
 pub mod video;
@@ -15,6 +17,8 @@ pub enum MediaError {
     Io { path: String, source: std::io::Error },
     #[error("could not decode {path}: {source}")]
     Decode { path: String, source: ::image::ImageError },
+    #[error("{0} has no frames")]
+    NoFrames(String),
     #[error("resize failed: {0}")]
     Resize(String),
     #[error("video: {0}")]

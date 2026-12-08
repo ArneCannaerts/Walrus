@@ -1,0 +1,12 @@
+{
+  "format_version": 1,
+  "name": "Premultiplied alpha: a fading ramp over a flat colour and over a checkerboard",
+  "canvas": { "width": 144, "height": 84, "background": "#00a060" },
+  "assets": [{ "id": 1, "path": "checker.png" }, { "id": 2, "path": "ramp.png" }],
+  "root": [1, 2, 3],
+  "nodes": [
+    { "id": 1, "transform": { "position": [8, 4], "anchor": [0, 0] }, "content": { "type": "image", "asset": 2, "size": [128, 36] } },
+    { "id": 2, "transform": { "position": [8, 44], "anchor": [0, 0] }, "content": { "type": "image", "asset": 1, "size": [128, 36] } },
+    { "id": 3, "transform": { "position": [8, 44], "anchor": [0, 0] }, "opacity": 0.8, "content": { "type": "image", "asset": 2, "size": [128, 36] } }
+  ]
+}

@@ -48,6 +48,7 @@ fn main() {
                 opacity: 1.0,
                 blend: BlendMode::Normal,
             })],
+            cache_scope: None,
         };
         let px =
             render_to_rgba(&gpu, &mut compositor, &textures, &snap, || player.before_submit(&interop), || player.after_submit(&interop));

@@ -1,0 +1,18 @@
+{
+  "format_version": 1,
+  "name": "Group isolation: a translucent group, a screen group with a nested translucent group",
+  "canvas": { "width": 192, "height": 96, "background": "#1a1a1a" },
+  "assets": [{ "id": 1, "path": "checker.png" }, { "id": 2, "path": "ramp.png" }],
+  "root": [1, 4, 5],
+  "nodes": [
+    { "id": 1, "opacity": 0.5, "content": { "type": "group", "children": [2, 3] } },
+    { "id": 2, "transform": { "position": [10, 20], "anchor": [0, 0] }, "content": { "type": "solid", "size": [50, 50], "color": "#ff2020" } },
+    { "id": 3, "transform": { "position": [35, 30], "anchor": [0, 0] }, "content": { "type": "solid", "size": [50, 50], "color": "#2040ff" } },
+    { "id": 4, "transform": { "position": [90, 8], "anchor": [0, 0] }, "content": { "type": "image", "asset": 2, "size": [100, 80] } },
+    { "id": 5, "blend": "screen", "content": { "type": "group", "children": [6, 7] } },
+    { "id": 6, "transform": { "position": [100, 20], "anchor": [0, 0] }, "content": { "type": "solid", "size": [50, 50], "color": "#20c040" } },
+    { "id": 7, "opacity": 0.6, "content": { "type": "group", "children": [8, 9] } },
+    { "id": 8, "transform": { "position": [120, 40], "anchor": [0, 0] }, "content": { "type": "image", "asset": 1, "size": [40, 40] } },
+    { "id": 9, "transform": { "position": [140, 30], "anchor": [0, 0] }, "content": { "type": "solid", "size": [40, 20], "color": "#ffffff" } }
+  ]
+}

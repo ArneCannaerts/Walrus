@@ -19,7 +19,7 @@ pub use compositor::Compositor;
 pub use gpu::{Gpu, GpuError};
 pub use surface::{AcquiredFrame, OutputSurface, PresentOutcome, present_frames};
 pub use textures::{GpuImage, SampleFlags, TextureStore};
-pub use walrus_scene::snapshot::{BlendMode, DrawItem, FrameSnapshot, Quad, QuadSource, TextureKey, Wrap};
+pub use walrus_scene::snapshot::{BlendMode, CacheKey, DrawItem, FrameSnapshot, Quad, QuadSource, TextureKey, Wrap};
 
 /// Format used for every output surface's render view.
 pub const SURFACE_VIEW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;

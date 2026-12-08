@@ -3,11 +3,14 @@
 //! Every quad becomes one instance of a unit quad. Groups that need isolation
 //! are rendered into a pooled offscreen layer first and then composited as a
 //! single quad, so only subtrees that need it pay for an extra target.
+//!
+//! [`DrawItem::Cached`] runs are kept in their own textures across frames and
+//! re-rendered only when their key changes.
 
 use crate::textures::{SampleFlags, TextureStore};
-use crate::{BlendMode, DrawItem, FrameSnapshot, LAYER_FORMAT, Quad, QuadSource, Wrap};
+use crate::{BlendMode, CacheKey, DrawItem, FrameSnapshot, LAYER_FORMAT, Quad, QuadSource, Wrap};
 use bytemuck::{Pod, Zeroable};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use walrus_core::{Affine2, Color, RectF, SizeU};
 
 #[repr(C)]
@@ -21,6 +24,9 @@ struct Instance {
 
 const FLAG_DECODE_SRGB: u32 = 1;
 const FLAG_OPAQUE: u32 = 2;
+/// Keep bilinear filtering inside the quad's uv rectangle, so a crop does
+/// not bleed in the neighbouring source pixels at its edges.
+const FLAG_CLAMP_UV: u32 = 4;
 
 /// Which bind group a draw uses.
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +34,19 @@ enum Binding {
     White,
     Image(crate::TextureKey, Wrap),
     Layer(usize),
+    Cache(CacheSlot),
+}
+
+/// Where cached layers live: one slot per (scope, id); the epoch says which
+/// version of the content the slot holds.
+type CacheSlot = (u64, u32);
+
+/// Where a pass draws.
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    Frame,
+    Pool(usize),
+    Cache(CacheSlot),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -37,20 +56,27 @@ struct Draw {
     instance: u32,
 }
 
-/// One render pass: a target (output or a pooled layer) and its draws.
+/// One render pass: a target and its draws.
 #[derive(Debug)]
 struct Pass {
-    target: Option<usize>, // None = the frame target
+    target: Target,
     clear: Color,
     draws: Vec<Draw>,
 }
 
+/// An offscreen texture the compositor draws into and then samples.
 #[derive(Debug)]
 struct Layer {
     size: SizeU,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
+}
+
+#[derive(Debug)]
+struct CachedLayer {
+    epoch: u64,
+    layer: Layer,
 }
 
 #[derive(Debug)]
@@ -63,7 +89,9 @@ pub struct Compositor {
     /// Instances already written to `instances` for the current submission.
     instance_cursor: u64,
     layer_sampler: wgpu::Sampler,
+    /// Pool for isolated groups, reused every frame.
     layers: Vec<Layer>,
+    caches: HashMap<CacheSlot, CachedLayer>,
 }
 
 fn blend_state(mode: BlendMode) -> wgpu::BlendState {
@@ -105,6 +133,7 @@ impl Compositor {
                 ..Default::default()
             }),
             layers: Vec::new(),
+            caches: HashMap::new(),
         }
     }
 
@@ -160,8 +189,14 @@ impl Compositor {
                 return i;
             }
         }
+        self.layers.push(self.make_layer(device, textures, size, "group layer"));
+        in_use.push(true);
+        self.layers.len() - 1
+    }
+
+    fn make_layer(&self, device: &wgpu::Device, textures: &TextureStore, size: SizeU, label: &str) -> Layer {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("group layer"),
+            label: Some(label),
             size: wgpu::Extent3d { width: size.width, height: size.height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
@@ -173,26 +208,31 @@ impl Compositor {
         });
         let view = texture.create_view(&Default::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("group layer"),
+            label: Some(label),
             layout: &textures.layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.layer_sampler) },
             ],
         });
-        self.layers.push(Layer { size, _texture: texture, view, bind_group });
-        in_use.push(true);
-        self.layers.len() - 1
+        Layer { size, _texture: texture, view, bind_group }
     }
 
-    /// Frees pooled layers that were not used in the last frame.
+    /// Frees the pooled group layers (they are recreated on demand). Cached
+    /// layers are kept.
     pub fn trim(&mut self) {
         self.layers.clear();
     }
 
-    /// Approximate GPU memory held by pooled layers.
+    /// Frees every cached layer of `scope` (for example when an output goes away).
+    pub fn drop_cache_scope(&mut self, scope: u64) {
+        self.caches.retain(|(s, _), _| *s != scope);
+    }
+
+    /// Approximate GPU memory held by pooled and cached layers.
     pub fn layer_memory_bytes(&self) -> u64 {
-        self.layers.iter().map(|l| l.size.width as u64 * l.size.height as u64 * 8).sum()
+        let bytes = |l: &Layer| l.size.width as u64 * l.size.height as u64 * 8;
+        self.layers.iter().map(bytes).sum::<u64>() + self.caches.values().map(|c| bytes(&c.layer)).sum::<u64>()
     }
 
     /// Starts a new submission. Call before encoding the first target of each
@@ -217,11 +257,14 @@ impl Compositor {
         format: wgpu::TextureFormat,
     ) -> wgpu::CommandBuffer {
         let size = snapshot.size;
-        let mut instances = Vec::new();
-        let mut passes = Vec::new();
-        let mut in_use = vec![false; self.layers.len()];
-        let root = self.build_pass(device, textures, size, &snapshot.items, None, snapshot.clear, &mut instances, &mut passes, &mut in_use);
-        debug_assert_eq!(root, passes.len() - 1);
+        let mut b =
+            Builder { instances: Vec::new(), passes: Vec::new(), in_use: vec![false; self.layers.len()], caches_used: HashSet::new() };
+        let root = self.build_pass(device, textures, size, &snapshot.items, Target::Frame, snapshot.clear, &mut b);
+        debug_assert_eq!(root, b.passes.len() - 1);
+        if let Some(scope) = snapshot.cache_scope {
+            self.caches.retain(|slot, _| slot.0 != scope || b.caches_used.contains(slot));
+        }
+        let Builder { instances, passes, .. } = b;
 
         let count = instances.len() as u64;
         if self.instance_cursor + count > self.instance_capacity {
@@ -242,7 +285,7 @@ impl Compositor {
 
         // Make sure every pipeline exists before borrowing them immutably.
         for p in &passes {
-            let fmt = if p.target.is_some() { LAYER_FORMAT } else { format };
+            let fmt = if matches!(p.target, Target::Frame) { format } else { LAYER_FORMAT };
             for d in &p.draws {
                 self.pipeline(device, d.blend, fmt);
             }
@@ -251,8 +294,9 @@ impl Compositor {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         for p in &passes {
             let (view, fmt) = match p.target {
-                Some(i) => (&self.layers[i].view, LAYER_FORMAT),
-                None => (target, format),
+                Target::Pool(i) => (&self.layers[i].view, LAYER_FORMAT),
+                Target::Cache(slot) => (&self.caches[&slot].layer.view, LAYER_FORMAT),
+                Target::Frame => (target, format),
             };
             let c = p.clear.premultiplied();
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -281,6 +325,7 @@ impl Compositor {
                         None => continue,
                     },
                     Binding::Layer(i) => &self.layers[i].bind_group,
+                    Binding::Cache(slot) => &self.caches[&slot].layer.bind_group,
                 };
                 rp.set_pipeline(&self.pipelines[&(d.blend, fmt)]);
                 rp.set_bind_group(0, bg, &[]);
@@ -290,8 +335,8 @@ impl Compositor {
         encoder.finish()
     }
 
-    /// Builds the pass for `items` (after the passes of any nested groups) and
-    /// returns its index.
+    /// Builds the pass for `items` (after the passes of any nested groups and
+    /// stale caches) and returns its index.
     #[allow(clippy::too_many_arguments)]
     fn build_pass(
         &mut self,
@@ -299,17 +344,15 @@ impl Compositor {
         textures: &TextureStore,
         size: SizeU,
         items: &[DrawItem],
-        target: Option<usize>,
+        target: Target,
         clear: Color,
-        instances: &mut Vec<Instance>,
-        passes: &mut Vec<Pass>,
-        in_use: &mut Vec<bool>,
+        b: &mut Builder,
     ) -> usize {
         let mut draws = Vec::with_capacity(items.len());
         for item in items {
             match item {
                 DrawItem::Quad(q) => {
-                    if let Some(d) = push_quad(textures, size, q, instances) {
+                    if let Some(d) = push_quad(textures, size, q, &mut b.instances) {
                         draws.push(d);
                     }
                 }
@@ -317,28 +360,68 @@ impl Compositor {
                     if *opacity <= 0.0 || children.is_empty() {
                         continue;
                     }
-                    let layer = self.acquire_layer(device, textures, size, in_use);
-                    self.build_pass(device, textures, size, children, Some(layer), Color::TRANSPARENT, instances, passes, in_use);
-                    let full = RectF::new(0.0, 0.0, size.width as f32, size.height as f32);
-                    instances.push(make_instance(
-                        size,
-                        &Affine2::from_rect(&full),
-                        RectF::UNIT,
-                        [1.0; 4],
-                        *opacity,
-                        SampleFlags::default(),
-                    ));
-                    draws.push(Draw { binding: Binding::Layer(layer), blend: *blend, instance: instances.len() as u32 - 1 });
+                    let layer = self.acquire_layer(device, textures, size, &mut b.in_use);
+                    self.build_pass(device, textures, size, children, Target::Pool(layer), Color::TRANSPARENT, b);
+                    draws.push(full_layer_draw(size, Binding::Layer(layer), *opacity, *blend, &mut b.instances));
+                }
+                DrawItem::Cached { key, clear, items: children } => {
+                    let slot = (key.scope, key.id);
+                    b.caches_used.insert(slot);
+                    let fresh = self.caches.get(&slot).is_some_and(|c| c.epoch == key.epoch && c.layer.size == size);
+                    if !fresh {
+                        self.refresh_cache(device, textures, size, *key);
+                        self.build_pass(device, textures, size, children, Target::Cache(slot), *clear, b);
+                    }
+                    draws.push(full_layer_draw(size, Binding::Cache(slot), 1.0, BlendMode::Normal, &mut b.instances));
                 }
             }
         }
-        passes.push(Pass { target, clear, draws });
-        passes.len() - 1
+        b.passes.push(Pass { target, clear, draws });
+        b.passes.len() - 1
+    }
+
+    /// Makes the slot for `key` hold a texture of `size` marked with the
+    /// key's epoch; its contents are redrawn by the caller.
+    fn refresh_cache(&mut self, device: &wgpu::Device, textures: &TextureStore, size: SizeU, key: CacheKey) {
+        let slot = (key.scope, key.id);
+        match self.caches.get_mut(&slot) {
+            Some(c) if c.layer.size == size => c.epoch = key.epoch,
+            _ => {
+                let layer = self.make_layer(device, textures, size, "cached layer");
+                self.caches.insert(slot, CachedLayer { epoch: key.epoch, layer });
+            }
+        }
     }
 }
 
-fn make_instance(size: SizeU, transform: &Affine2, uv: RectF, color: [f32; 4], opacity: f32, flags: SampleFlags) -> Instance {
-    let bits = if flags.decode_srgb { FLAG_DECODE_SRGB } else { 0 } | if flags.force_opaque { FLAG_OPAQUE } else { 0 };
+/// State collected while building the passes of one frame.
+struct Builder {
+    instances: Vec<Instance>,
+    passes: Vec<Pass>,
+    /// Pool layers taken this frame.
+    in_use: Vec<bool>,
+    caches_used: HashSet<CacheSlot>,
+}
+
+/// A quad covering the whole target that samples a layer.
+fn full_layer_draw(size: SizeU, binding: Binding, opacity: f32, blend: BlendMode, instances: &mut Vec<Instance>) -> Draw {
+    let full = RectF::new(0.0, 0.0, size.width as f32, size.height as f32);
+    instances.push(make_instance(size, &Affine2::from_rect(&full), RectF::UNIT, [1.0; 4], opacity, SampleFlags::default(), false));
+    Draw { binding, blend, instance: instances.len() as u32 - 1 }
+}
+
+fn make_instance(
+    size: SizeU,
+    transform: &Affine2,
+    uv: RectF,
+    color: [f32; 4],
+    opacity: f32,
+    flags: SampleFlags,
+    clamp_uv: bool,
+) -> Instance {
+    let bits = if flags.decode_srgb { FLAG_DECODE_SRGB } else { 0 }
+        | if flags.force_opaque { FLAG_OPAQUE } else { 0 }
+        | if clamp_uv { FLAG_CLAMP_UV } else { 0 };
     // Output pixels -> clip space: x' = 2x/w - 1, y' = 1 - 2y/h.
     let m = transform.0;
     let sx = 2.0 / size.width as f32;
@@ -362,6 +445,8 @@ fn push_quad(textures: &TextureStore, size: SizeU, q: &Quad, instances: &mut Vec
             (Binding::Image(key, wrap), [1.0; 4], img.flags)
         }
     };
-    instances.push(make_instance(size, &q.transform, q.uv, color, q.opacity, decode));
+    // Crops need clamping; full images and repeating tiles do not.
+    let clamp_uv = matches!(q.source, QuadSource::Texture { wrap: Wrap::Clamp, .. }) && q.uv != RectF::UNIT;
+    instances.push(make_instance(size, &q.transform, q.uv, color, q.opacity, decode, clamp_uv));
     Some(Draw { binding, blend: q.blend, instance: instances.len() as u32 - 1 })
 }

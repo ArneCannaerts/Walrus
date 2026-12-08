@@ -1,0 +1,18 @@
+{
+  "format_version": 1,
+  "name": "Blend modes over a checkerboard: normal, add, multiply, screen at 75%",
+  "canvas": { "width": 192, "height": 96, "background": "#808080" },
+  "assets": [{ "id": 1, "path": "checker.png" }],
+  "root": [1, 2, 3, 4, 5],
+  "nodes": [
+    { "id": 1, "transform": { "anchor": [0, 0] }, "content": { "type": "image", "asset": 1, "size": [192, 96] } },
+    { "id": 2, "transform": { "position": [8, 28], "anchor": [0, 0] }, "opacity": 0.75,
+      "content": { "type": "solid", "size": [40, 40], "color": "#3399ff" } },
+    { "id": 3, "transform": { "position": [56, 28], "anchor": [0, 0] }, "opacity": 0.75, "blend": "add",
+      "content": { "type": "solid", "size": [40, 40], "color": "#3399ff" } },
+    { "id": 4, "transform": { "position": [104, 28], "anchor": [0, 0] }, "opacity": 0.75, "blend": "multiply",
+      "content": { "type": "solid", "size": [40, 40], "color": "#3399ff" } },
+    { "id": 5, "transform": { "position": [152, 28], "anchor": [0, 0] }, "opacity": 0.75, "blend": "screen",
+      "content": { "type": "solid", "size": [40, 40], "color": "#3399ff" } }
+  ]
+}

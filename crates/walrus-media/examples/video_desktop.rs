@@ -87,6 +87,7 @@ fn main() {
                         opacity: 1.0,
                         blend: BlendMode::Normal,
                     })],
+                    cache_scope: None,
                 };
                 commands.push(compositor.encode(&gpu.device, &gpu.queue, &textures, &snap, frame.view(), SURFACE_VIEW_FORMAT));
                 frames.push(frame);

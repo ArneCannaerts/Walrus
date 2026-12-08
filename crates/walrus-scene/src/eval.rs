@@ -1,0 +1,531 @@
+//! Turns a compiled scene at time `t` into a frame snapshot for one output,
+//! and says when that output next needs a frame.
+//!
+//! Evaluation is a pure function of the scene, the time, the view and the
+//! textures the host has ready; it allocates only the snapshot itself.
+//!
+//! Groups are isolated (drawn into their own layer) only when the result
+//! would differ otherwise: opacity below 1 over more than one item, or a
+//! blend mode other than normal. Runs of top-level nodes that never change
+//! are wrapped in [`DrawItem::Cached`] when the rest of the scene animates,
+//! so a "static background + animated clock" frame costs one textured quad
+//! plus the clock.
+
+use crate::compiled::{CompiledNode, CompiledScene, Kind};
+use crate::snapshot::{BlendMode, CacheKey, DrawItem, FrameSnapshot, Quad, QuadSource, TextureKey, Wrap};
+use glam::{Mat3, Vec2, Vec3};
+use walrus_core::{Affine2, Color, FitMode, FocalPoint, NextChange, RectF, SizeU, fit_source};
+
+/// A texture the host has ready for an asset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Texture {
+    pub key: TextureKey,
+    /// Size of the original file in pixels (the texture itself may be
+    /// smaller); crops are expressed in these pixels.
+    pub source_size: Vec2,
+}
+
+/// The host's side of evaluation: which textures are ready.
+pub trait Resources {
+    /// A still image, or `None` while it is still loading.
+    fn image(&self, asset: u32) -> Option<Texture>;
+    /// The frame of an animated image shown at `time` (seconds on the
+    /// animation's own clock), and when the next frame is due on that clock.
+    fn animated_frame(&self, asset: u32, time: f64) -> Option<(Texture, NextChange)>;
+}
+
+/// Where and how a scene is shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    /// Canvas units to output pixels.
+    pub canvas_to_output: Affine2,
+    pub size: SizeU,
+    /// Enables layer caching for this output.
+    pub cache: Option<CacheScope>,
+}
+
+/// Identifies one output's caches; see [`CacheKey`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheScope {
+    pub scope: u64,
+    /// Bump whenever textures or the view change.
+    pub epoch: u64,
+}
+
+impl View {
+    /// Shows a `canvas`-sized scene on an output of `size`, fitted like a
+    /// wallpaper image. `Tile` is treated as `Center`.
+    pub fn fit(canvas: Vec2, size: SizeU, mode: FitMode, focal: FocalPoint) -> View {
+        let mode = if mode == FitMode::Tile { FitMode::Center } else { mode };
+        let target = RectF::new(0.0, 0.0, size.width as f32, size.height as f32);
+        let fitted = fit_source(canvas, target, mode, focal, 1.0);
+        // `fitted.uv` is the visible part of the canvas (normalized), drawn
+        // into `fitted.dest`.
+        let src_min = fitted.uv.min() * canvas;
+        let src_size = fitted.uv.size() * canvas;
+        let scale = fitted.dest.size() / src_size.max(Vec2::splat(f32::EPSILON));
+        let m = Mat3::from_translation(fitted.dest.min()) * Mat3::from_scale(scale) * Mat3::from_translation(-src_min);
+        View { canvas_to_output: Affine2(m), size, cache: None }
+    }
+}
+
+/// The result of evaluating one output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Evaluated {
+    pub snapshot: FrameSnapshot,
+    /// When this output needs its next frame (scene time).
+    pub next_change: NextChange,
+    /// Some content was left out because its texture is not ready yet.
+    pub incomplete: bool,
+}
+
+/// Evaluates `scene` at scene time `t` for one output.
+pub fn evaluate(scene: &CompiledScene, t: f64, view: &View, resources: &dyn Resources) -> Evaluated {
+    let mut ev = Evaluator {
+        scene,
+        t,
+        resources,
+        bounds: RectF::new(0.0, 0.0, view.size.width as f32, view.size.height as f32),
+        next: NextChange::Never,
+        incomplete: false,
+    };
+    let root = view.canvas_to_output.0;
+    let cache = view.cache.filter(|_| scene.is_animated());
+
+    let mut items = Vec::new();
+    let mut run = Run::default();
+    for i in scene.top_level() {
+        let node = &scene.nodes[i];
+        let was_incomplete = ev.incomplete;
+        let mut out = Vec::new();
+        ev.node(i, root, &mut out);
+        match cache {
+            Some(_) if !node.animated => {
+                if run.items.is_empty() {
+                    run.start = i as u32;
+                    run.at_bottom = items.is_empty();
+                    run.complete = true;
+                }
+                run.complete &= ev.incomplete == was_incomplete;
+                run.items.extend(out);
+            }
+            _ => {
+                run.flush(cache, scene.background, &mut items);
+                items.extend(out);
+            }
+        }
+    }
+    run.flush(cache, scene.background, &mut items);
+
+    Evaluated {
+        snapshot: FrameSnapshot { size: view.size, clear: scene.background, items, cache_scope: view.cache.map(|c| c.scope) },
+        next_change: ev.next,
+        incomplete: ev.incomplete,
+    }
+}
+
+/// Consecutive top-level items that never change.
+#[derive(Default)]
+struct Run {
+    items: Vec<DrawItem>,
+    start: u32,
+    /// Nothing is drawn below the run (only the clear colour).
+    at_bottom: bool,
+    /// Every texture the run needs was ready.
+    complete: bool,
+}
+
+impl Run {
+    fn flush(&mut self, cache: Option<CacheScope>, background: Color, out: &mut Vec<DrawItem>) {
+        let items = std::mem::take(&mut self.items);
+        // Caching a single quad saves nothing. A cached run is composited
+        // with normal blending onto what is below it, which only equals
+        // drawing the items there if every item blends normally, or if the
+        // run is the bottom of the frame and is cached on top of the clear
+        // colour.
+        let worth_it = items.len() > 1 || items.iter().any(|i| !matches!(i, DrawItem::Quad(_)));
+        let exact = self.at_bottom || items.iter().all(|i| i.blend() == BlendMode::Normal);
+        match cache {
+            Some(scope) if self.complete && worth_it && exact => out.push(DrawItem::Cached {
+                key: CacheKey { scope: scope.scope, id: self.start, epoch: scope.epoch },
+                clear: if self.at_bottom { background } else { Color::TRANSPARENT },
+                items,
+            }),
+            _ => out.extend(items),
+        }
+    }
+}
+
+struct Evaluator<'a> {
+    scene: &'a CompiledScene,
+    t: f64,
+    resources: &'a dyn Resources,
+    /// The output in pixels, for culling.
+    bounds: RectF,
+    next: NextChange,
+    incomplete: bool,
+}
+
+impl Evaluator<'_> {
+    fn watch(&mut self, c: NextChange) {
+        self.next = self.next.min(c);
+    }
+
+    /// Appends what node `i` draws, in the space given by `parent`.
+    fn node(&mut self, i: usize, parent: Mat3, out: &mut Vec<DrawItem>) {
+        let n = &self.scene.nodes[i];
+        let t = self.t;
+        for c in
+            [n.position.next_change(t), n.rotation.next_change(t), n.scale.next_change(t), n.skew.next_change(t), n.opacity.next_change(t)]
+        {
+            self.watch(c);
+        }
+        let opacity = n.opacity.value_at(t).clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            // Invisible right now; the opacity track says when that ends.
+            return;
+        }
+        match &n.kind {
+            Kind::Group => self.group(i, n, parent * local_matrix(n, t, Vec2::ZERO), opacity, out),
+            Kind::Solid { size, color } => {
+                self.watch(color.next_change(t));
+                let source = QuadSource::Solid(color.value_at(t));
+                self.quad(parent * local_matrix(n, t, *size), *size, source, RectF::UNIT, opacity, n.blend, out);
+            }
+            Kind::Image { asset, size, crop } => {
+                let Some(tex) = self.resources.image(*asset) else {
+                    self.incomplete = true;
+                    return;
+                };
+                self.texture(n, parent, tex, *size, *crop, opacity, out);
+            }
+            Kind::AnimatedImage { asset, size, crop, speed } => {
+                let rate = *speed as f64;
+                let Some((tex, next)) = self.resources.animated_frame(*asset, t * rate) else {
+                    self.incomplete = true;
+                    return;
+                };
+                self.watch(next.from_local(0.0, rate));
+                self.texture(n, parent, tex, *size, *crop, opacity, out);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn texture(
+        &mut self,
+        n: &CompiledNode,
+        parent: Mat3,
+        tex: Texture,
+        size: Option<Vec2>,
+        crop: Option<RectF>,
+        opacity: f32,
+        out: &mut Vec<DrawItem>,
+    ) {
+        let src = tex.source_size.max(Vec2::ONE);
+        let (uv, natural) = match crop {
+            Some(c) => (RectF::new(c.x / src.x, c.y / src.y, c.width / src.x, c.height / src.y), c.size()),
+            None => (RectF::UNIT, src),
+        };
+        let size = size.unwrap_or(natural);
+        let source = QuadSource::Texture { key: tex.key, wrap: Wrap::Clamp };
+        self.quad(parent * local_matrix(n, self.t, size), size, source, uv, opacity, n.blend, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn quad(&mut self, m: Mat3, size: Vec2, source: QuadSource, uv: RectF, opacity: f32, blend: BlendMode, out: &mut Vec<DrawItem>) {
+        let transform = Affine2(m * Mat3::from_scale(size));
+        if transform.unit_bounds().intersection(&self.bounds).is_none() {
+            return;
+        }
+        out.push(DrawItem::Quad(Quad { source, transform, uv, opacity, blend }));
+    }
+
+    fn group(&mut self, i: usize, n: &CompiledNode, m: Mat3, opacity: f32, out: &mut Vec<DrawItem>) {
+        let mut children = Vec::new();
+        let mut c = i + 1;
+        while c < n.end as usize {
+            self.node(c, m, &mut children);
+            c = self.scene.nodes[c].end as usize;
+        }
+        if children.is_empty() {
+            return;
+        }
+        if n.blend == BlendMode::Normal && opacity >= 1.0 {
+            // Nothing to isolate: the children draw straight into the parent.
+            out.extend(children);
+            return;
+        }
+        if n.blend == BlendMode::Normal && children.len() == 1 {
+            // One normally blended item: the group's opacity can be applied
+            // to it directly instead of through a layer.
+            match &mut children[0] {
+                DrawItem::Quad(q) if q.blend == BlendMode::Normal => q.opacity *= opacity,
+                DrawItem::Group { opacity: o, blend: BlendMode::Normal, .. } => *o *= opacity,
+                _ => {
+                    out.push(DrawItem::Group { items: children, opacity, blend: n.blend });
+                    return;
+                }
+            }
+            out.extend(children);
+            return;
+        }
+        out.push(DrawItem::Group { items: children, opacity, blend: n.blend });
+    }
+}
+
+/// `translate(position) * rotate * skew * scale * translate(-anchor * size)`.
+fn local_matrix(n: &CompiledNode, t: f64, size: Vec2) -> Mat3 {
+    let skew = n.skew.value_at(t);
+    let skew = Mat3::from_cols(Vec3::new(1.0, skew.y.tan(), 0.0), Vec3::new(skew.x.tan(), 1.0, 0.0), Vec3::Z);
+    Mat3::from_translation(n.position.value_at(t))
+        * Mat3::from_angle(n.rotation.value_at(t))
+        * skew
+        * Mat3::from_scale(n.scale.value_at(t))
+        * Mat3::from_translation(-n.anchor * size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::{Asset, AssetId, Content, Node, NodeId, SceneDocument, Transform};
+    use std::path::Path;
+    use walrus_core::{Animatable, Easing, Keyframe, Repeat, Track};
+
+    struct Ready;
+    impl Resources for Ready {
+        fn image(&self, asset: u32) -> Option<Texture> {
+            Some(Texture { key: TextureKey(asset as u64 + 100), source_size: Vec2::new(400.0, 200.0) })
+        }
+        fn animated_frame(&self, asset: u32, time: f64) -> Option<(Texture, NextChange)> {
+            // 10 frames per second.
+            let next = ((time * 10.0).floor() + 1.0) / 10.0;
+            Some((Texture { key: TextureKey(asset as u64 + 200), source_size: Vec2::new(100.0, 100.0) }, NextChange::At(next)))
+        }
+    }
+
+    struct Loading;
+    impl Resources for Loading {
+        fn image(&self, _: u32) -> Option<Texture> {
+            None
+        }
+        fn animated_frame(&self, _: u32, _: f64) -> Option<(Texture, NextChange)> {
+            None
+        }
+    }
+
+    fn node(id: u32, transform: Transform, content: Content) -> Node {
+        Node {
+            id: NodeId(id),
+            name: String::new(),
+            enabled: true,
+            visible: true,
+            locked: false,
+            transform,
+            opacity: 1.0.into(),
+            blend: BlendMode::Normal,
+            content,
+        }
+    }
+
+    fn solid(id: u32, pos: Vec2, size: Vec2) -> Node {
+        node(id, Transform::at_top_left(pos), Content::Solid { size, color: Color::WHITE.into() })
+    }
+
+    fn fade() -> Animatable<f32> {
+        Animatable::Keyframes(
+            Track::new(
+                vec![
+                    Keyframe { time: 0.0, value: 0.0, easing: Easing::Linear },
+                    Keyframe { time: 1.0, value: 1.0, easing: Easing::Hold },
+                    Keyframe { time: 3.0, value: 1.0, easing: Easing::Linear },
+                ],
+                Repeat::Loop,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn scene(nodes: Vec<Node>, root: &[u32]) -> CompiledScene {
+        let mut doc = SceneDocument::new(1000, 500);
+        doc.assets = vec![Asset { id: AssetId(1), path: "a.png".into() }, Asset { id: AssetId(2), path: "b.gif".into() }];
+        doc.nodes = nodes;
+        doc.root = root.iter().map(|i| NodeId(*i)).collect();
+        CompiledScene::compile(&doc, Path::new(".")).unwrap()
+    }
+
+    fn identity_view() -> View {
+        View { canvas_to_output: Affine2::IDENTITY, size: SizeU::new(1000, 500), cache: None }
+    }
+
+    fn quads(items: &[DrawItem]) -> Vec<&Quad> {
+        items.iter().filter_map(|i| if let DrawItem::Quad(q) = i { Some(q) } else { None }).collect()
+    }
+
+    #[test]
+    fn transforms_place_content_boxes() {
+        let mut n = node(
+            1,
+            Transform { position: Vec2::new(500.0, 250.0).into(), rotation: 90.0.into(), ..Default::default() },
+            Content::Solid { size: Vec2::new(200.0, 100.0), color: Color::WHITE.into() },
+        );
+        n.transform.anchor = Vec2::splat(0.5);
+        let s = scene(vec![n], &[1]);
+        let e = evaluate(&s, 0.0, &identity_view(), &Ready);
+        let q = quads(&e.snapshot.items)[0];
+        // Rotated 90 degrees about its centre: 100 wide, 200 tall around (500, 250).
+        assert!(q.transform.unit_bounds().approx_eq(&RectF::new(450.0, 150.0, 100.0, 200.0), 1e-3));
+        assert_eq!(e.next_change, NextChange::Never);
+        assert!(!e.incomplete);
+    }
+
+    #[test]
+    fn images_use_their_pixel_size_and_crop() {
+        let mut n = node(
+            1,
+            Transform::at_top_left(Vec2::ZERO),
+            Content::Image { asset: AssetId(1), size: None, crop: Some(RectF::new(100.0, 50.0, 200.0, 100.0)) },
+        );
+        n.transform.scale = Vec2::splat(2.0).into();
+        let s = scene(vec![n], &[1]);
+        let e = evaluate(&s, 0.0, &identity_view(), &Ready);
+        let q = quads(&e.snapshot.items)[0];
+        assert!(q.transform.unit_bounds().approx_eq(&RectF::new(0.0, 0.0, 400.0, 200.0), 1e-3));
+        assert!(q.uv.approx_eq(&RectF::new(0.25, 0.25, 0.5, 0.5), 1e-6));
+        assert_eq!(q.source, QuadSource::Texture { key: TextureKey(100), wrap: Wrap::Clamp });
+
+        let e = evaluate(&s, 0.0, &identity_view(), &Loading);
+        assert!(e.incomplete && e.snapshot.items.is_empty());
+    }
+
+    #[test]
+    fn groups_isolate_only_when_needed() {
+        let group = |opacity: f32, blend: BlendMode, children: Vec<u32>| {
+            let mut g = node(
+                1,
+                Transform::at_top_left(Vec2::new(10.0, 0.0)),
+                Content::Group { children: children.into_iter().map(NodeId).collect() },
+            );
+            g.opacity = opacity.into();
+            g.blend = blend;
+            g
+        };
+        let kids = || vec![solid(2, Vec2::ZERO, Vec2::splat(10.0)), solid(3, Vec2::new(5.0, 0.0), Vec2::splat(10.0))];
+        let eval = |g: Node, nodes: Vec<Node>| {
+            let listed = g.content.children().to_vec();
+            let mut all = vec![g];
+            all.extend(nodes.into_iter().filter(|n| listed.contains(&n.id)));
+            evaluate(&scene(all, &[1]), 0.0, &identity_view(), &Ready).snapshot.items
+        };
+
+        // Opaque, normal: flattened, children offset by the group's position.
+        let items = eval(group(1.0, BlendMode::Normal, vec![2, 3]), kids());
+        assert_eq!(quads(&items).len(), 2);
+        assert!(quads(&items)[0].transform.unit_bounds().approx_eq(&RectF::new(10.0, 0.0, 10.0, 10.0), 1e-4));
+
+        // Translucent with overlapping children: isolated.
+        let items = eval(group(0.5, BlendMode::Normal, vec![2, 3]), kids());
+        assert!(matches!(&items[..], [DrawItem::Group { opacity, items, .. }] if *opacity == 0.5 && items.len() == 2));
+
+        // Translucent with one child: opacity folded into the child.
+        let items = eval(group(0.5, BlendMode::Normal, vec![2]), kids());
+        assert!(matches!(&items[..], [DrawItem::Quad(q)] if q.opacity == 0.5));
+
+        // Non-normal blend: isolated even when opaque.
+        let items = eval(group(1.0, BlendMode::Screen, vec![2]), kids());
+        assert!(matches!(&items[..], [DrawItem::Group { blend: BlendMode::Screen, .. }]));
+    }
+
+    #[test]
+    fn next_change_follows_animations_and_frames() {
+        let mut faded = solid(1, Vec2::ZERO, Vec2::splat(10.0));
+        faded.opacity = fade();
+        let gif = node(2, Transform::default(), Content::AnimatedImage { asset: AssetId(2), size: None, crop: None, speed: 2.0 });
+        let s = scene(vec![faded.clone()], &[1]);
+        assert_eq!(evaluate(&s, 0.5, &identity_view(), &Ready).next_change, NextChange::Continuous);
+        assert_eq!(evaluate(&s, 1.5, &identity_view(), &Ready).next_change, NextChange::At(3.0));
+        // Invisible at t = 0 exactly, but the fade starts right away.
+        let e = evaluate(&s, 0.0, &identity_view(), &Ready);
+        assert!(e.snapshot.items.is_empty() && e.next_change == NextChange::Continuous);
+
+        // At speed 2, local time 2.5 shows frame 25; frame 26 is due at local
+        // 2.6, i.e. scene time 1.3.
+        let s = scene(vec![gif], &[2]);
+        match evaluate(&s, 1.25, &identity_view(), &Ready).next_change {
+            NextChange::At(t) => assert!((t - 1.3).abs() < 1e-9, "{t}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn off_screen_content_is_culled_but_still_scheduled() {
+        let mut n = solid(1, Vec2::new(5000.0, 0.0), Vec2::splat(10.0));
+        n.transform.position = Animatable::Keyframes(
+            Track::new(
+                vec![
+                    Keyframe { time: 0.0, value: Vec2::new(5000.0, 0.0), easing: Easing::Hold },
+                    Keyframe { time: 2.0, value: Vec2::ZERO, easing: Easing::Linear },
+                ],
+                Repeat::None,
+            )
+            .unwrap(),
+        );
+        let e = evaluate(&scene(vec![n], &[1]), 1.0, &identity_view(), &Ready);
+        assert!(e.snapshot.items.is_empty());
+        assert_eq!(e.next_change, NextChange::At(2.0));
+    }
+
+    #[test]
+    fn static_runs_are_cached_when_something_animates() {
+        let bg = node(
+            1,
+            Transform::at_top_left(Vec2::ZERO),
+            Content::Image { asset: AssetId(1), size: Some(Vec2::new(1000.0, 500.0)), crop: None },
+        );
+        let deco = solid(2, Vec2::ZERO, Vec2::splat(50.0));
+        let mut clock = solid(3, Vec2::new(100.0, 100.0), Vec2::splat(10.0));
+        clock.opacity = fade();
+        let mut top = solid(4, Vec2::new(200.0, 0.0), Vec2::splat(10.0));
+        top.blend = BlendMode::Multiply;
+        let top2 = solid(5, Vec2::new(300.0, 0.0), Vec2::splat(10.0));
+        let s = scene(vec![bg, deco, clock, top, top2], &[1, 2, 3, 4, 5]);
+        let mut view = identity_view();
+        view.cache = Some(CacheScope { scope: 7, epoch: 3 });
+
+        let items = evaluate(&s, 0.5, &view, &Ready).snapshot.items;
+        // [cached bg + deco on the background colour] [clock] [multiply quad, plain] [quad]
+        assert_eq!(items.len(), 4, "{items:#?}");
+        match &items[0] {
+            DrawItem::Cached { key, clear, items } => {
+                assert_eq!(*key, CacheKey { scope: 7, id: 0, epoch: 3 });
+                assert_eq!(*clear, Color::BLACK);
+                assert_eq!(items.len(), 2);
+            }
+            other => panic!("{other:?}"),
+        }
+        // The run above the clock contains a multiply, which would blend
+        // against the wrong backdrop inside a cache, so it is drawn directly.
+        assert!(matches!(items[2], DrawItem::Quad(ref q) if q.blend == BlendMode::Multiply));
+
+        // Nothing is cached when a texture is missing, or when nothing animates.
+        assert!(!evaluate(&s, 0.5, &view, &Loading).snapshot.items.iter().any(|i| matches!(i, DrawItem::Cached { .. })));
+        let still = scene(vec![solid(1, Vec2::ZERO, Vec2::ONE), solid(2, Vec2::ONE, Vec2::ONE)], &[1, 2]);
+        assert!(!evaluate(&still, 0.0, &view, &Ready).snapshot.items.iter().any(|i| matches!(i, DrawItem::Cached { .. })));
+    }
+
+    #[test]
+    fn fit_view_maps_the_canvas_like_a_wallpaper() {
+        let canvas = Vec2::new(1920.0, 1080.0);
+        // Portrait output, cover, centred: the canvas is scaled to the height
+        // and its middle third shows.
+        let v = View::fit(canvas, SizeU::new(1080, 1920), FitMode::Cover, FocalPoint::CENTER);
+        let p = v.canvas_to_output.transform_point(Vec2::new(960.0, 540.0));
+        assert!((p - Vec2::new(540.0, 960.0)).length() < 1e-3);
+        let s = 1920.0 / 1080.0;
+        assert!((v.canvas_to_output.transform_point(Vec2::new(961.0, 540.0)).x - p.x - s).abs() < 1e-3);
+        // Contain: letterboxed, whole canvas visible.
+        let v = View::fit(canvas, SizeU::new(1080, 1920), FitMode::Contain, FocalPoint::CENTER);
+        let top_left = v.canvas_to_output.transform_point(Vec2::ZERO);
+        assert!((top_left - Vec2::new(0.0, (1920.0 - 607.5) / 2.0)).length() < 1e-2);
+    }
+}

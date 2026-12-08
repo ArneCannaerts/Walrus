@@ -40,7 +40,7 @@ fn pattern(size: SizeU, hue: usize, t: f32) -> FrameSnapshot {
         opacity: 0.9,
         blend: BlendMode::Normal,
     }));
-    FrameSnapshot { size, clear: Color::BLACK, items }
+    FrameSnapshot { size, clear: Color::BLACK, items, cache_scope: None }
 }
 
 fn main() {

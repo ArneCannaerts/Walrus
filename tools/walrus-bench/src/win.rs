@@ -36,8 +36,61 @@ struct ProcSample {
 struct ThreadReport {
     tid: usize,
     name: String,
+    /// Module and offset the thread started in, e.g. `amdxc64.dll+0x1a2b0`.
+    start: String,
     cpu_percent: f64,
     wakeups_per_s: f64,
+}
+
+/// Where thread `tid` of process `pid` started: the module containing its
+/// Win32 start address, plus the offset. Tells unnamed driver and runtime
+/// threads apart.
+fn thread_start(pid: u32, tid: usize) -> String {
+    use windows::Wdk::System::Threading::{NtQueryInformationThread, ThreadQuerySetWin32StartAddress};
+    use windows::Win32::Foundation::{CloseHandle, HMODULE};
+    use windows::Win32::System::ProcessStatus::{EnumProcessModules, GetModuleBaseNameW, GetModuleInformation, MODULEINFO};
+    use windows::Win32::System::Threading::{
+        OpenProcess, OpenThread, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, THREAD_QUERY_INFORMATION,
+    };
+    // SAFETY: plain queries on handles we open and close here; buffers are
+    // sized as the APIs require.
+    unsafe {
+        let Ok(th) = OpenThread(THREAD_QUERY_INFORMATION, false, tid as u32) else { return String::new() };
+        let mut start = 0usize;
+        let status = NtQueryInformationThread(
+            th,
+            ThreadQuerySetWin32StartAddress,
+            (&mut start as *mut usize).cast(),
+            size_of::<usize>() as u32,
+            std::ptr::null_mut(),
+        );
+        let _ = CloseHandle(th);
+        if status.is_err() || start == 0 {
+            return String::new();
+        }
+        let Ok(ph) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else { return format!("{start:#x}") };
+        let mut modules = vec![HMODULE::default(); 1024];
+        let mut needed = 0u32;
+        let mut found = format!("{start:#x}");
+        if EnumProcessModules(ph, modules.as_mut_ptr(), (modules.len() * size_of::<HMODULE>()) as u32, &mut needed).is_ok() {
+            let count = (needed as usize / size_of::<HMODULE>()).min(modules.len());
+            for m in &modules[..count] {
+                let mut info = MODULEINFO::default();
+                if GetModuleInformation(ph, *m, &mut info, size_of::<MODULEINFO>() as u32).is_err() {
+                    continue;
+                }
+                let base = info.lpBaseOfDll as usize;
+                if (base..base + info.SizeOfImage as usize).contains(&start) {
+                    let mut name = [0u16; 260];
+                    let len = GetModuleBaseNameW(ph, Some(*m), &mut name) as usize;
+                    found = format!("{}+{:#x}", String::from_utf16_lossy(&name[..len]), start - base);
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(ph);
+        found
+    }
 }
 
 fn thread_name(tid: usize) -> String {
@@ -236,6 +289,7 @@ pub fn main() -> i32 {
             top_threads.push(ThreadReport {
                 tid,
                 name: thread_name(tid),
+                start: thread_start(pid, tid),
                 cpu_percent: (cpu - c0) as f64 / 1e7 / elapsed * 100.0,
                 wakeups_per_s: sw.saturating_sub(s0) as f64 / elapsed,
             });

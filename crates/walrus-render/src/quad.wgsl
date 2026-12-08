@@ -15,6 +15,7 @@ struct VsOut {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) flags: u32,
+    @location(3) @interpolate(flat) uv_rect: vec4<f32>, // u0 v0 u1 v1
 };
 
 @group(0) @binding(0) var tex: texture_2d<f32>;
@@ -32,6 +33,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
     out.uv = inst.uv.xy + corner * inst.uv.zw;
     out.color = inst.color * inst.offset.z;
     out.flags = u32(inst.offset.w);
+    out.uv_rect = vec4<f32>(inst.uv.xy, inst.uv.xy + inst.uv.zw);
     return out;
 }
 
@@ -43,7 +45,15 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    var s = textureSample(tex, samp, in.uv);
+    var uv = in.uv;
+    if ((in.flags & 4u) != 0u) {
+        // Keep the bilinear footprint inside the crop rectangle.
+        let half_texel = 0.5 / vec2<f32>(textureDimensions(tex));
+        let lo = min(in.uv_rect.xy, in.uv_rect.zw) + half_texel;
+        let hi = max(in.uv_rect.xy, in.uv_rect.zw) - half_texel;
+        uv = clamp(uv, lo, max(lo, hi));
+    }
+    var s = textureSample(tex, samp, uv);
     if ((in.flags & 2u) != 0u) {
         s.a = 1.0;
     }

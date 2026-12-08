@@ -14,6 +14,8 @@ mod config;
 mod engine;
 #[cfg(windows)]
 mod images;
+#[cfg(windows)]
+mod scenes;
 
 #[cfg(not(windows))]
 fn main() {
@@ -50,7 +52,8 @@ const USAGE: &str = "usage: walrus-host [--config <file>] [--log-level <filter>]
   --config <file>       settings file (default: %APPDATA%\\Walrus\\settings.toml)
   --log-level <filter>  e.g. debug, or info,walrus_host=trace (default: info)
   --list-monitors       print a [[monitor]] entry for each connected monitor
-  --quit                ask the running walrus-host to exit";
+  --quit                ask the running walrus-host to exit
+  --ignore-occlusion    keep animating under covering windows (for measurements)";
 
 #[cfg(windows)]
 #[derive(Debug, Default)]
@@ -59,6 +62,7 @@ struct Options {
     log_level: Option<String>,
     list_monitors: bool,
     quit: bool,
+    ignore_occlusion: bool,
 }
 
 #[cfg(windows)]
@@ -72,6 +76,7 @@ impl Options {
                 "--log-level" => o.log_level = Some(it.next().ok_or("--log-level needs a filter")?.clone()),
                 "--list-monitors" => o.list_monitors = true,
                 "--quit" => o.quit = true,
+                "--ignore-occlusion" => o.ignore_occlusion = true,
                 "-h" | "--help" => return Err("Walrus wallpaper host".into()),
                 other => return Err(format!("unknown argument: {other}")),
             }
@@ -100,7 +105,8 @@ fn run(options: Options) -> anyhow::Result<()> {
         Some(p) => std::path::absolute(p)?,
         None => shell::roaming_app_data()?.join("Walrus").join("settings.toml"),
     };
-    let log_dir = shell::local_app_data()?.join("Walrus").join("logs");
+    let local = shell::local_app_data()?.join("Walrus");
+    let log_dir = local.join("logs");
     init_logging(&log_dir, options.log_level.as_deref().unwrap_or("info"))?;
     tracing::info!("Walrus {} starting; settings: {}", env!("CARGO_PKG_VERSION"), config_file.display());
 
@@ -108,7 +114,9 @@ fn run(options: Options) -> anyhow::Result<()> {
         tracing::info!("another walrus-host is already running; exiting");
         return Ok(());
     };
-    engine::Engine::new(engine::Paths { config_file })?.run()
+    let scene_cache = local.join("cache").join("scenes");
+    let engine_options = engine::Options { ignore_occlusion: options.ignore_occlusion };
+    engine::Engine::new(engine::Paths { config_file, scene_cache }, engine_options)?.run()
 }
 
 /// Prints ready-to-paste `[[monitor]]` tables.

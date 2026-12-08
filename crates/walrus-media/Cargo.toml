@@ -3,6 +3,7 @@ name = "walrus-media"
 description = "Turns files into GPU textures: image decoding and resizing, Media Foundation video."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

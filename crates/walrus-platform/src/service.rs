@@ -36,6 +36,11 @@ pub enum PlatformCommand {
     SyncOutputs(Vec<MonitorInfo>),
     /// Update the tray menu to show the paused state.
     SetPaused(bool),
+    /// Start or stop reporting [`PlatformEvent::Visibility`]. Tracking costs
+    /// wakeups while the user works (window events), so it should only be on
+    /// while something animates; a static wallpaper does not need it. When
+    /// turned off, every monitor is reported visible once.
+    TrackVisibility(bool),
     /// Destroy every window, restore the stock wallpaper and end the thread.
     Shutdown,
 }
@@ -59,6 +64,8 @@ pub enum PlatformEvent {
     Tray(TrayAction),
     /// Windows is logging off or shutting down.
     EndSession,
+    /// Another process asked us to exit (see [`crate::shell::request_quit`]).
+    QuitRequested,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +96,32 @@ pub enum TrayAction {
     Quit,
 }
 
+/// Callback run on the platform thread after every event it sends, so a
+/// consumer that sleeps on something other than the channel (a waitable
+/// timer, for example) can be woken.
+pub type EventNotify = Box<dyn Fn() + Send + 'static>;
+
+/// How to start the platform thread.
+#[derive(Default)]
+pub struct PlatformOptions {
+    /// Show the tray icon and menu.
+    pub tray: bool,
+    /// Called after each [`PlatformEvent`] is queued.
+    pub notify: Option<EventNotify>,
+    /// Start with visibility tracking on (see [`PlatformCommand::TrackVisibility`]).
+    pub track_visibility: bool,
+}
+
+impl std::fmt::Debug for PlatformOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlatformOptions")
+            .field("tray", &self.tray)
+            .field("notify", &self.notify.is_some())
+            .field("track_visibility", &self.track_visibility)
+            .finish()
+    }
+}
+
 /// Handle to the platform thread.
 #[derive(Debug)]
 pub struct Platform {
@@ -100,14 +133,15 @@ pub struct Platform {
 impl Platform {
     /// Starts the platform thread. The first event is always
     /// [`PlatformEvent::MonitorsChanged`].
-    pub fn start(tray: bool) -> Result<(Platform, Receiver<PlatformEvent>)> {
+    pub fn start(options: PlatformOptions) -> Result<(Platform, Receiver<PlatformEvent>)> {
+        let PlatformOptions { tray, notify, track_visibility } = options;
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
         let (evt_tx, evt_rx) = crossbeam_channel::unbounded();
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<isize>>(1);
         let thread = std::thread::Builder::new()
             .name("walrus-platform".into())
             .spawn(move || {
-                let mut service = match Service::new(cmd_rx, evt_tx, tray) {
+                let mut service = match Service::new(cmd_rx, evt_tx, notify, tray, track_visibility) {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -149,11 +183,16 @@ impl Drop for Platform {
     }
 }
 
+/// Window class of the hidden message window (also used to find a running host).
+pub(crate) const MESSAGE_CLASS: PCWSTR = w!("WalrusMessageWindow");
 const WM_APP_COMMAND: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const TIMER_DISPLAY: usize = 1;
 const TIMER_VISIBILITY: usize = 2;
 const TIMER_DESKTOP_RETRY: usize = 3;
+const TIMER_LOCATION_REHOOK: usize = 4;
+/// See `Service::location_changed`.
+const LOCATION_REHOOK_MS: u32 = 500;
 const DISPLAY_DEBOUNCE_MS: u32 = 500;
 const VISIBILITY_DELAY_MS: u32 = 150;
 const DESKTOP_RETRY_MS: u32 = 2000;
@@ -168,6 +207,8 @@ const MENU_QUIT: usize = 4;
 enum Internal {
     DisplayMaybeChanged,
     VisibilityMaybeChanged,
+    ForegroundChanged,
+    LocationChanged { window_moved: bool },
     Timer(usize),
     Command,
     TaskbarCreated,
@@ -176,6 +217,7 @@ enum Internal {
     Session(SessionEvent),
     TrayMenu,
     EndSession,
+    QuitRequested,
 }
 
 thread_local! {
@@ -196,6 +238,7 @@ struct Output {
 struct Service {
     commands: Receiver<PlatformCommand>,
     events: Sender<PlatformEvent>,
+    notify: Option<EventNotify>,
     message_hwnd: HWND,
     instance: HINSTANCE,
     monitors: Vec<MonitorInfo>,
@@ -206,6 +249,10 @@ struct Service {
     last_visibility: Vec<(MonitorId, Occlusion)>,
     visibility_pending: bool,
     hooks: Vec<HWINEVENTHOOK>,
+    /// LOCATIONCHANGE hook for the foreground window's thread, and that thread.
+    location_hook: Option<(HWINEVENTHOOK, u32)>,
+    /// Whether visibility is being tracked (hooks installed).
+    tracking: bool,
     power_notifications: Vec<HPOWERNOTIFY>,
     tray: bool,
     paused: bool,
@@ -213,7 +260,13 @@ struct Service {
 }
 
 impl Service {
-    fn new(commands: Receiver<PlatformCommand>, events: Sender<PlatformEvent>, tray: bool) -> Result<Self> {
+    fn new(
+        commands: Receiver<PlatformCommand>,
+        events: Sender<PlatformEvent>,
+        notify: Option<EventNotify>,
+        tray: bool,
+        track_visibility: bool,
+    ) -> Result<Self> {
         crate::enable_per_monitor_dpi_awareness();
         // SAFETY: registering classes and creating our own hidden window on this thread.
         unsafe {
@@ -223,7 +276,7 @@ impl Service {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(message_wndproc),
                 hInstance: instance,
-                lpszClassName: w!("WalrusMessageWindow"),
+                lpszClassName: MESSAGE_CLASS,
                 hCursor: cursor.unwrap_or_default(),
                 ..Default::default()
             };
@@ -240,20 +293,8 @@ impl Service {
 
             // A hidden top-level window (not message-only: those miss broadcasts
             // such as WM_DISPLAYCHANGE and WM_SETTINGCHANGE).
-            let message_hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                w!("WalrusMessageWindow"),
-                w!("Walrus"),
-                WS_POPUP,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                Some(instance),
-                None,
-            )?;
+            let message_hwnd =
+                CreateWindowExW(WS_EX_TOOLWINDOW, MESSAGE_CLASS, w!("Walrus"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None)?;
 
             TASKBAR_CREATED.with(|c| c.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
 
@@ -268,25 +309,9 @@ impl Service {
                 tracing::warn!("session notifications unavailable: {e}");
             }
 
-            // Out-of-context hooks are delivered through this thread's message loop.
-            let ranges = [
-                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-                (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
-                (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-                (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
-                (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
-                (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
-            ];
-            let hooks = ranges
-                .iter()
-                .map(|&(min, max)| {
-                    SetWinEventHook(min, max, None, Some(win_event_proc), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
-                })
-                .filter(|h| !h.is_invalid())
-                .collect();
-
             let mut service = Service {
                 commands,
+                notify,
                 events,
                 message_hwnd,
                 instance,
@@ -296,7 +321,9 @@ impl Service {
                 wanted: None,
                 last_visibility: Vec::new(),
                 visibility_pending: false,
-                hooks,
+                hooks: Vec::new(),
+                location_hook: None,
+                tracking: false,
                 power_notifications,
                 tray,
                 paused: false,
@@ -306,7 +333,9 @@ impl Service {
                 service.add_tray_icon();
             }
             service.refresh_monitors(true);
-            service.schedule_visibility();
+            if track_visibility {
+                service.set_tracking(true);
+            }
             tracing::debug!("platform thread {} ready", GetCurrentThreadId());
             Ok(service)
         }
@@ -315,6 +344,8 @@ impl Service {
     fn emit(&self, event: PlatformEvent) {
         if self.events.send(event).is_err() {
             tracing::debug!("platform event dropped: engine gone");
+        } else if let Some(n) = &self.notify {
+            n();
         }
     }
 
@@ -351,11 +382,36 @@ impl Service {
     fn handle(&mut self, note: Internal) {
         match note {
             Internal::DisplayMaybeChanged => self.set_timer(TIMER_DISPLAY, DISPLAY_DEBOUNCE_MS),
-            Internal::VisibilityMaybeChanged => self.schedule_visibility(),
+            Internal::VisibilityMaybeChanged => {
+                if self.tracking {
+                    self.schedule_visibility();
+                }
+            }
+            Internal::ForegroundChanged => {
+                if self.tracking {
+                    self.kill_timer(TIMER_LOCATION_REHOOK);
+                    self.follow_foreground();
+                    self.schedule_visibility();
+                }
+            }
+            Internal::LocationChanged { window_moved } => {
+                if self.tracking {
+                    self.location_changed(window_moved);
+                }
+            }
+            Internal::Timer(TIMER_LOCATION_REHOOK) => {
+                self.kill_timer(TIMER_LOCATION_REHOOK);
+                if self.tracking {
+                    self.follow_foreground();
+                    self.schedule_visibility();
+                }
+            }
             Internal::Timer(TIMER_DISPLAY) => {
                 self.kill_timer(TIMER_DISPLAY);
                 self.refresh_monitors(false);
-                self.schedule_visibility();
+                if self.tracking {
+                    self.schedule_visibility();
+                }
             }
             Internal::Timer(TIMER_VISIBILITY) => {
                 self.kill_timer(TIMER_VISIBILITY);
@@ -388,6 +444,7 @@ impl Service {
             Internal::Session(s) => self.emit(PlatformEvent::Session(s)),
             Internal::TrayMenu => self.show_tray_menu(),
             Internal::EndSession => self.emit(PlatformEvent::EndSession),
+            Internal::QuitRequested => self.emit(PlatformEvent::QuitRequested),
         }
     }
 
@@ -398,6 +455,7 @@ impl Service {
                 self.sync_outputs(monitors);
             }
             PlatformCommand::SetPaused(p) => self.paused = p,
+            PlatformCommand::TrackVisibility(on) => self.set_tracking(on),
             PlatformCommand::Shutdown => {
                 self.running = false;
                 // SAFETY: ends GetMessageW on this thread.
@@ -414,6 +472,114 @@ impl Service {
     fn kill_timer(&self, id: usize) {
         // SAFETY: as above.
         let _ = unsafe { KillTimer(Some(self.message_hwnd), id) };
+    }
+
+    /// Installs or removes the window-event hooks behind visibility tracking.
+    ///
+    /// Out-of-context hooks are delivered through this thread's message loop,
+    /// one wakeup per event. The global ones below fire on user actions
+    /// only. `EVENT_OBJECT_LOCATIONCHANGE` is different: the system raises it
+    /// for every cursor movement (measured 180 to 500 per second while the
+    /// mouse moves), so it is hooked for the foreground window's thread only
+    /// and throttled (see [`Self::location_changed`]).
+    fn set_tracking(&mut self, on: bool) {
+        if on == self.tracking {
+            return;
+        }
+        self.tracking = on;
+        // SAFETY: hooks are created and removed on this thread.
+        unsafe {
+            if on {
+                let ranges = [
+                    (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                    (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+                    (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+                    (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
+                    (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+                ];
+                self.hooks = ranges
+                    .iter()
+                    .map(|&(min, max)| {
+                        SetWinEventHook(min, max, None, Some(win_event_proc), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+                    })
+                    .filter(|h| !h.is_invalid())
+                    .collect();
+                self.follow_foreground();
+                self.schedule_visibility();
+                tracing::debug!("visibility tracking on");
+            } else {
+                for h in self.hooks.drain(..) {
+                    let _ = UnhookWinEvent(h);
+                }
+                if let Some((h, _)) = self.location_hook.take() {
+                    let _ = UnhookWinEvent(h);
+                }
+                self.kill_timer(TIMER_VISIBILITY);
+                self.kill_timer(TIMER_LOCATION_REHOOK);
+                self.visibility_pending = false;
+                let all_visible: Vec<_> = self.monitors.iter().map(|m| (m.id.clone(), Occlusion::Visible)).collect();
+                if all_visible != self.last_visibility {
+                    self.last_visibility = all_visible.clone();
+                    self.emit(PlatformEvent::Visibility(all_visible));
+                }
+                tracing::debug!("visibility tracking off");
+            }
+        }
+    }
+
+    /// A LOCATIONCHANGE arrived from the foreground thread. Most are cursor
+    /// movements, so the hook is removed at once and re-installed after
+    /// [`LOCATION_REHOOK_MS`], followed by a visibility check that catches
+    /// anything that moved meanwhile. This bounds the cost to a few wakeups
+    /// per second however fast the mouse moves, at the price of noticing a
+    /// maximize up to that much later.
+    fn location_changed(&mut self, window_moved: bool) {
+        if let Some((h, _)) = self.location_hook.take() {
+            // SAFETY: our hook, removed on the thread that made it.
+            let _ = unsafe { UnhookWinEvent(h) };
+            self.set_timer(TIMER_LOCATION_REHOOK, LOCATION_REHOOK_MS);
+        }
+        if window_moved {
+            self.schedule_visibility();
+        }
+    }
+
+    /// Moves the LOCATIONCHANGE hook to the thread of the current foreground
+    /// window, so maximizing, restoring or resizing it is noticed without
+    /// receiving every cursor movement on the system. A window that changes
+    /// size while it is not in the foreground is picked up at the next
+    /// foreground, show/hide or minimize event.
+    fn follow_foreground(&mut self) {
+        if !self.tracking {
+            return;
+        }
+        // SAFETY: plain queries; the hook is owned by this thread and released here or in teardown.
+        unsafe {
+            let fg = GetForegroundWindow();
+            let mut pid = 0u32;
+            let tid = if fg.is_invalid() { 0 } else { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+            if self.location_hook.is_some_and(|(_, t)| t == tid) {
+                return;
+            }
+            if let Some((h, _)) = self.location_hook.take() {
+                let _ = UnhookWinEvent(h);
+            }
+            if tid == 0 || pid == std::process::id() {
+                return;
+            }
+            let h = SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(win_event_proc),
+                pid,
+                tid,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            if !h.is_invalid() {
+                self.location_hook = Some((h, tid));
+            }
+        }
     }
 
     /// Rate-limits visibility work: the first event arms a short timer, later
@@ -614,6 +780,9 @@ impl Service {
         self.destroy_outputs();
         // SAFETY: releasing registrations made in `new`, on the same thread.
         unsafe {
+            if let Some((h, _)) = self.location_hook.take() {
+                let _ = UnhookWinEvent(h);
+            }
             for h in self.hooks.drain(..) {
                 let _ = UnhookWinEvent(h);
             }
@@ -712,6 +881,11 @@ unsafe extern "system" fn message_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             }
         }
         WM_QUERYENDSESSION => return LRESULT(1),
+        // A polite request to exit; never let DefWindowProc destroy this window.
+        WM_CLOSE => {
+            push(Internal::QuitRequested);
+            return LRESULT(0);
+        }
         WM_ENDSESSION => {
             if wparam.0 != 0 {
                 push(Internal::EndSession);
@@ -761,15 +935,23 @@ unsafe extern "system" fn win_event_proc(
     _thread: u32,
     _time: u32,
 ) {
-    // Only whole top-level windows matter; carets, cursors and child controls do not.
-    if hwnd.is_invalid() || id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
+    let is_window = !hwnd.is_invalid() && id_object == OBJID_WINDOW.0 && id_child == CHILDID_SELF as i32;
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        // Any location event (cursor ones included) throttles the hook.
+        // SAFETY: plain query on the handle we were given.
+        let window_moved = is_window && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd;
+        push(Internal::LocationChanged { window_moved });
         return;
     }
-    if event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE {
+    // Only whole top-level windows matter; carets, cursors and child controls do not.
+    if !is_window {
+        return;
+    }
+    if event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE {
         // SAFETY: plain query on the handle we were given.
         if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
             return;
         }
     }
-    push(Internal::VisibilityMaybeChanged);
+    push(if event == EVENT_SYSTEM_FOREGROUND { Internal::ForegroundChanged } else { Internal::VisibilityMaybeChanged });
 }

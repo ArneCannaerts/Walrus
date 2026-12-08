@@ -47,7 +47,7 @@ fn main() {
     tracing_subscriber::fmt().with_env_filter("info,wgpu_core=warn,wgpu_hal=warn").init();
     let seconds: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(6);
 
-    let (platform, events) = Platform::start(false).expect("platform");
+    let (platform, events) = Platform::start(Default::default()).expect("platform");
     let monitors = match events.recv().expect("event") {
         PlatformEvent::MonitorsChanged(m) => m,
         other => panic!("unexpected first event {other:?}"),

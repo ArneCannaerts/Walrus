@@ -17,6 +17,7 @@
 pub mod desktop;
 pub mod monitors;
 mod service;
+pub mod shell;
 mod visibility;
 pub mod wait;
 
@@ -24,7 +25,7 @@ use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
     WindowsDisplayHandle,
 };
-pub use service::{Platform, PlatformCommand, PlatformEvent, PowerEvent, SessionEvent, TrayAction};
+pub use service::{EventNotify, Platform, PlatformCommand, PlatformEvent, PlatformOptions, PowerEvent, SessionEvent, TrayAction};
 use std::num::NonZeroIsize;
 pub use visibility::Occlusion;
 pub use walrus_core::{MonitorId, MonitorInfo};

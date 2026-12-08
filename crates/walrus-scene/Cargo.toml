@@ -3,6 +3,7 @@ name = "walrus-scene"
 description = "What a wallpaper is: scene model, serialization, animation evaluation, frame snapshots."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

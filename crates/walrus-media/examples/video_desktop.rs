@@ -8,6 +8,8 @@
 //! * `WALRUS_SAMPLE=1` prints a CPU profile of the render thread at exit.
 //! * `WALRUS_NOVIDEO=1` draws a solid colour instead of the video (isolates
 //!   swapchain cost from video cost; decoding still runs for pacing).
+//! * `WALRUS_TRACK=1` turns on visibility tracking (to measure its wakeups;
+//!   this spike does not pause on occlusion).
 
 #[path = "common/sampler.rs"]
 mod sampler;
@@ -29,7 +31,9 @@ fn main() {
     let seconds: f64 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(3600.0);
     let novideo = std::env::var_os("WALRUS_NOVIDEO").is_some();
 
-    let (platform, events) = Platform::start(false).expect("platform");
+    let track_visibility = std::env::var_os("WALRUS_TRACK").is_some();
+    let (platform, events) =
+        Platform::start(walrus_platform::PlatformOptions { track_visibility, ..Default::default() }).expect("platform");
     let PlatformEvent::MonitorsChanged(monitors) = events.recv().unwrap() else { panic!("first event") };
     platform.send(PlatformCommand::SyncOutputs(monitors)).unwrap();
     let outputs = loop {

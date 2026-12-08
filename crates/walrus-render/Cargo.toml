@@ -3,6 +3,7 @@ name = "walrus-render"
 description = "wgpu render engine: per-output surfaces, compositor, video texture interop."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

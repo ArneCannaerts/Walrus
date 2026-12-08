@@ -13,7 +13,7 @@
 //!   lengths are canvas units (canvas pixels at 100% scale).
 
 use crate::SceneError;
-use crate::snapshot::BlendMode;
+use crate::snapshot::{BlendMode, MaskChannel, MaskMode, MaskShape};
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -114,6 +114,135 @@ pub struct Node {
     #[serde(default, skip_serializing_if = "is_normal")]
     pub blend: BlendMode,
     pub content: Content,
+    /// Limits where the node shows; folded in order (see [`Mask`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masks: Vec<Mask>,
+    /// Clipping mask: the node shows only where the nearest node below it in
+    /// the same list that is not clipped itself (its *base*) is opaque.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clip: bool,
+}
+
+impl Node {
+    /// A visible, unmasked node with the default transform.
+    pub fn new(id: NodeId, content: Content) -> Self {
+        Self {
+            id,
+            name: String::new(),
+            enabled: true,
+            visible: true,
+            locked: false,
+            transform: Transform::default(),
+            opacity: opaque(),
+            blend: BlendMode::Normal,
+            content,
+            masks: Vec::new(),
+            clip: false,
+        }
+    }
+
+    /// Every asset the node uses: its content's and its masks'.
+    pub fn assets(&self) -> impl Iterator<Item = AssetId> + '_ {
+        self.content.asset().into_iter().chain(self.mask_images())
+    }
+
+    /// Assets the node's image masks use.
+    pub fn mask_images(&self) -> impl Iterator<Item = AssetId> + '_ {
+        self.masks.iter().filter_map(|m| match m.source {
+            MaskSource::Image { asset, .. } => Some(asset),
+            _ => None,
+        })
+    }
+
+    /// Nodes this node's masks read.
+    pub fn mask_layers(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.masks.iter().filter_map(|m| match m.source {
+            MaskSource::Layer { node, .. } => Some(node),
+            _ => None,
+        })
+    }
+}
+
+/// Limits where a node shows.
+///
+/// Each mask gives a coverage between 0 and 1 for every point, which is
+/// inverted if asked, scaled by `opacity`, and combined with the coverage of
+/// the masks before it by `mode`. The stack starts from no coverage, or from
+/// full coverage when the first mask subtracts or intersects. The node is
+/// then drawn with its alpha multiplied by the result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mask {
+    pub source: MaskSource,
+    #[serde(default, skip_serializing_if = "is_add")]
+    pub mode: MaskMode,
+    #[serde(default = "opaque", skip_serializing_if = "is_opaque")]
+    pub opacity: Animatable<f32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert: bool,
+    /// Places the mask's box (shapes and images) or its space (gradients) in
+    /// the node's space: the content box, with `(0, 0)` at its top-left
+    /// corner, or a group's own origin. Layer masks ignore it.
+    #[serde(default, skip_serializing_if = "Transform::is_identity")]
+    pub transform: Transform,
+}
+
+fn is_add(m: &MaskMode) -> bool {
+    *m == MaskMode::Add
+}
+
+/// Where a mask's coverage comes from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MaskSource {
+    /// Inside the outline covers, outside does not.
+    Shape {
+        kind: MaskShape,
+        /// The shape's box, in canvas units.
+        size: Vec2,
+        /// Corner radius of a rectangle.
+        #[serde(default = "zero", skip_serializing_if = "is_zero")]
+        radius: Animatable<f32>,
+        /// Width of the soft edge, centred on the outline.
+        #[serde(default = "zero", skip_serializing_if = "is_zero")]
+        feather: Animatable<f32>,
+    },
+    /// Full coverage at `from`, fading to none at `to`.
+    Gradient { kind: GradientKind, from: Animatable<Vec2>, to: Animatable<Vec2> },
+    /// An image's alpha or brightness. Outside the image nothing is covered.
+    Image {
+        asset: AssetId,
+        /// Display size; the image's own pixel size when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<Vec2>,
+        #[serde(default, skip_serializing_if = "is_alpha")]
+        channel: MaskChannel,
+    },
+    /// Another node's alpha or brightness, as it is drawn (a matte). The
+    /// node may be hidden: it then only drives masks.
+    Layer {
+        node: NodeId,
+        #[serde(default, skip_serializing_if = "is_alpha")]
+        channel: MaskChannel,
+    },
+}
+
+/// The shape of a gradient mask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GradientKind {
+    /// Along the line from `from` to `to`.
+    #[default]
+    Linear,
+    /// By distance from `from`; `to` lies on the outer circle.
+    Radial,
+}
+
+fn zero() -> Animatable<f32> {
+    Animatable::Constant(0.0)
+}
+fn is_alpha(c: &MaskChannel) -> bool {
+    *c == MaskChannel::Alpha
 }
 
 fn yes() -> bool {
@@ -372,17 +501,92 @@ impl SceneDocument {
         }
 
         for n in &self.nodes {
-            validate_node(n, &assets).map_err(|why| SceneError::Invalid(format!("{}: {why}", n.id)))?;
+            validate_node(n, &assets, &nodes).map_err(|why| SceneError::Invalid(format!("{}: {why}", n.id)))?;
         }
+        self.check_clips()?;
+        self.check_mask_cycles(&nodes)?;
         // A file is either a video or a picture: they are decoded differently.
         let videos: HashSet<AssetId> =
             self.nodes.iter().filter_map(|n| matches!(n.content, Content::Video { .. }).then(|| n.content.asset()).flatten()).collect();
-        if let Some(n) = self
-            .nodes
-            .iter()
-            .find(|n| !matches!(n.content, Content::Video { .. }) && n.content.asset().is_some_and(|a| videos.contains(&a)))
-        {
+        let shows_as_picture = |n: &Node, a: AssetId| {
+            (n.content.asset() == Some(a) && !matches!(n.content, Content::Video { .. })) || n.mask_images().any(|m| m == a)
+        };
+        if let Some(n) = self.nodes.iter().find(|n| videos.iter().any(|v| shows_as_picture(n, *v))) {
             return invalid(format!("{} shows a video asset as an image", n.id));
+        }
+        Ok(())
+    }
+}
+
+impl SceneDocument {
+    /// The base a clipped node in `list` at `index` clips to: the nearest
+    /// node below it that is not clipped itself.
+    pub fn clip_base(&self, list: &[NodeId], index: usize) -> Option<NodeId> {
+        list[..index].iter().rev().copied().find(|id| self.node(*id).is_some_and(|n| !n.clip))
+    }
+
+    fn check_clips(&self) -> Result<(), SceneError> {
+        let lists = std::iter::once(&self.root[..]).chain(self.nodes.iter().map(|n| n.content.children()));
+        for list in lists {
+            for (i, id) in list.iter().enumerate() {
+                if self.node(*id).is_some_and(|n| n.clip) && self.clip_base(list, i).is_none() {
+                    return Err(SceneError::Invalid(format!("{id} is a clipping mask but has no layer below it to clip to")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drawing a node needs its children, the nodes its masks read and the
+    /// base it clips to. Those needs must not loop back to the node.
+    fn check_mask_cycles(&self, nodes: &HashMap<NodeId, &Node>) -> Result<(), SceneError> {
+        let mut needs: HashMap<NodeId, Vec<NodeId>> = HashMap::with_capacity(nodes.len());
+        let lists = std::iter::once(&self.root[..]).chain(self.nodes.iter().map(|n| n.content.children()));
+        for list in lists {
+            for (i, id) in list.iter().enumerate() {
+                let n = nodes[id];
+                let e = needs.entry(*id).or_default();
+                e.extend_from_slice(n.content.children());
+                e.extend(n.mask_layers());
+                if n.clip
+                    && let Some(base) = self.clip_base(list, i)
+                {
+                    e.push(base);
+                }
+            }
+        }
+        // Depth-first search; a node met again while on the stack closes a loop.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Mark {
+            Active,
+            Done,
+        }
+        let mut marks: HashMap<NodeId, Mark> = HashMap::with_capacity(nodes.len());
+        for start in self.nodes.iter().map(|n| n.id) {
+            if marks.contains_key(&start) {
+                continue;
+            }
+            let mut stack = vec![(start, 0usize)];
+            marks.insert(start, Mark::Active);
+            while let Some((id, next)) = stack.last_mut() {
+                let deps = needs.get(id).map(Vec::as_slice).unwrap_or_default();
+                if let Some(&dep) = deps.get(*next) {
+                    *next += 1;
+                    match marks.get(&dep) {
+                        Some(Mark::Active) => {
+                            return Err(SceneError::Invalid(format!("{dep} is masked by itself (a loop of layer or clipping masks)")));
+                        }
+                        Some(Mark::Done) => {}
+                        None => {
+                            marks.insert(dep, Mark::Active);
+                            stack.push((dep, 0));
+                        }
+                    }
+                } else {
+                    marks.insert(*id, Mark::Done);
+                    stack.pop();
+                }
+            }
         }
         Ok(())
     }
@@ -404,7 +608,7 @@ fn check_asset_path(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_node(n: &Node, assets: &HashSet<AssetId>) -> Result<(), String> {
+fn validate_node(n: &Node, assets: &HashSet<AssetId>, nodes: &HashMap<NodeId, &Node>) -> Result<(), String> {
     let positive = |v: Vec2, what: &str| {
         if v.is_finite() && v.x > 0.0 && v.y > 0.0 { Ok(()) } else { Err(format!("{what} must be positive, got {v}")) }
     };
@@ -435,6 +639,39 @@ fn validate_node(n: &Node, assets: &HashSet<AssetId>) -> Result<(), String> {
     {
         return Err(format!("speed must be positive, got {speed}"));
     }
+    let not_negative = |v: &Animatable<f32>, what: &str| {
+        if v.max_by(|x| if x.is_finite() { -x } else { f32::INFINITY }) <= 0.0 {
+            Ok(())
+        } else {
+            Err(format!("mask {what} must not be negative"))
+        }
+    };
+    for m in &n.masks {
+        if !m.transform.anchor.is_finite() {
+            return Err("mask anchor must be finite".into());
+        }
+        match &m.source {
+            MaskSource::Shape { size, radius, feather, .. } => {
+                positive(*size, "mask size")?;
+                not_negative(radius, "radius")?;
+                not_negative(feather, "feather")?;
+            }
+            MaskSource::Gradient { .. } => {}
+            MaskSource::Image { asset, size, .. } => {
+                if !assets.contains(asset) {
+                    return Err(format!("a mask uses {asset}, which is not defined"));
+                }
+                if let Some(s) = size {
+                    positive(*s, "mask size")?;
+                }
+            }
+            MaskSource::Layer { node, .. } => {
+                if !nodes.contains_key(node) {
+                    return Err(format!("a mask reads {node}, which is not defined"));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -458,6 +695,8 @@ pub(crate) mod tests {
                 opacity: 1.0.into(),
                 blend: BlendMode::Normal,
                 content: Content::Image { asset: AssetId(1), size: Some(Vec2::new(1920.0, 1080.0)), crop: None },
+                masks: Vec::new(),
+                clip: false,
             },
             Node {
                 id: NodeId(2),
@@ -478,6 +717,8 @@ pub(crate) mod tests {
                 ),
                 blend: BlendMode::Screen,
                 content: Content::Group { children: vec![NodeId(3)] },
+                masks: Vec::new(),
+                clip: false,
             },
             Node {
                 id: NodeId(3),
@@ -489,6 +730,8 @@ pub(crate) mod tests {
                 opacity: 1.0.into(),
                 blend: BlendMode::Normal,
                 content: Content::Solid { size: Vec2::new(200.0, 100.0), color: Color::parse_hex("#ff8800").unwrap().into() },
+                masks: Vec::new(),
+                clip: false,
             },
         ];
         doc
@@ -551,5 +794,89 @@ pub(crate) mod tests {
         assert_eq!(doc.parent_of(NodeId(3)), Some(Some(NodeId(2))));
         assert_eq!(doc.parent_of(NodeId(1)), Some(None));
         assert_eq!(doc.parent_of(NodeId(9)), None);
+    }
+
+    /// A 100x100 scene with `a.png` (asset 1) and `v.mp4` (asset 2) from
+    /// JSON fragments, validated.
+    pub(crate) fn from_nodes(root: &str, nodes: &str) -> Result<SceneDocument, SceneError> {
+        SceneDocument::from_json(&format!(
+            r#"{{ "format_version": 1, "canvas": {{ "width": 100, "height": 100 }},
+                 "assets": [{{ "id": 1, "path": "a.png" }}, {{ "id": 2, "path": "v.mp4" }}],
+                 "root": {root}, "nodes": [{nodes}] }}"#
+        ))
+    }
+
+    const BOX: &str = r##""content": { "type": "solid", "size": [10, 10], "color": "#ffffff" }"##;
+
+    fn error(root: &str, nodes: &str) -> String {
+        from_nodes(root, nodes).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn masks_round_trip() {
+        let doc = from_nodes(
+            "[1, 2, 3]",
+            &format!(
+                r#"{{ "id": 1, {BOX}, "masks": [
+                     {{ "source": {{ "shape": {{ "kind": "ellipse", "size": [10, 5], "feather": 2 }} }}, "mode": "subtract", "invert": true }},
+                     {{ "source": {{ "gradient": {{ "kind": "radial", "from": [0, 0], "to": [5, 0] }} }}, "opacity": 0.5 }},
+                     {{ "source": {{ "image": {{ "asset": 1, "channel": "luminance" }} }}, "transform": {{ "rotation": 10 }} }},
+                     {{ "source": {{ "layer": {{ "node": 3 }} }}, "mode": "intersect" }} ] }},
+                   {{ "id": 2, "clip": true, {BOX} }},
+                   {{ "id": 3, "visible": false, {BOX} }}"#
+            ),
+        )
+        .unwrap();
+        let text = doc.to_json();
+        assert_eq!(SceneDocument::from_json(&text).unwrap(), doc);
+        assert!(!text.contains("\"radius\"") && !text.contains("\"channel\": \"alpha\""), "defaults are left out");
+        let n = doc.node(NodeId(1)).unwrap();
+        assert_eq!(n.mask_images().collect::<Vec<_>>(), vec![AssetId(1)]);
+        assert_eq!(n.mask_layers().collect::<Vec<_>>(), vec![NodeId(3)]);
+        assert_eq!(doc.clip_base(&doc.root, 1), Some(NodeId(1)));
+    }
+
+    #[test]
+    fn mask_references_and_values_are_checked() {
+        let mask = |source: &str| format!(r#"{{ "id": 1, {BOX}, "masks": [{{ "source": {source} }}] }}"#);
+        assert!(error("[1]", &mask(r#"{ "layer": { "node": 9 } }"#)).contains("not defined"));
+        assert!(error("[1]", &mask(r#"{ "image": { "asset": 7 } }"#)).contains("not defined"));
+        assert!(error("[1]", &mask(r#"{ "shape": { "kind": "rectangle", "size": [0, 5] } }"#)).contains("positive"));
+        assert!(error("[1]", &mask(r#"{ "shape": { "kind": "ellipse", "size": [5, 5], "feather": -1 } }"#)).contains("negative"));
+        let video = r#"{ "id": 5, "content": { "type": "video", "asset": 2 } }"#;
+        assert!(error("[1, 5]", &format!("{}, {video}", mask(r#"{ "image": { "asset": 2 } }"#))).contains("video"));
+        let typo = r#"{ "shape": { "kind": "ellipse", "size": [5, 5], "fether": 1 } }"#;
+        assert!(error("[1]", &mask(typo)).contains("fether"));
+    }
+
+    #[test]
+    fn clips_need_a_layer_below() {
+        assert!(error("[1, 2]", &format!(r#"{{ "id": 1, "clip": true, {BOX} }}, {{ "id": 2, {BOX} }}"#)).contains("no layer below"));
+        // Several clipped layers share the base below them.
+        let doc = from_nodes(
+            "[1, 2, 3]",
+            &format!(r#"{{ "id": 1, {BOX} }}, {{ "id": 2, "clip": true, {BOX} }}, {{ "id": 3, "clip": true, {BOX} }}"#),
+        )
+        .unwrap();
+        assert_eq!(doc.clip_base(&doc.root, 2), Some(NodeId(1)));
+    }
+
+    #[test]
+    fn mask_loops_are_rejected() {
+        let layer = |node: u32| format!(r#""masks": [{{ "source": {{ "layer": {{ "node": {node} }} }} }}]"#);
+        // Masked by itself.
+        assert!(error("[1]", &format!(r#"{{ "id": 1, {BOX}, {} }}"#, layer(1))).contains("loop"));
+        // A child masked by its own group.
+        let nested = format!(r#"{{ "id": 1, "content": {{ "type": "group", "children": [2] }} }}, {{ "id": 2, {BOX}, {} }}"#, layer(1));
+        assert!(error("[1]", &nested).contains("loop"));
+        // Two nodes masking each other.
+        let mutual = format!(r#"{{ "id": 1, {BOX}, {} }}, {{ "id": 2, {BOX}, {} }}"#, layer(2), layer(1));
+        assert!(error("[1, 2]", &mutual).contains("loop"));
+        // A clip base masked by the layer clipped to it.
+        let clipped = format!(r#"{{ "id": 1, {BOX}, {} }}, {{ "id": 2, "clip": true, {BOX} }}"#, layer(2));
+        assert!(error("[1, 2]", &clipped).contains("loop"));
+        // A group masked by one of its children is fine: the child does not need the group.
+        let fine = format!(r#"{{ "id": 1, "content": {{ "type": "group", "children": [2] }}, {} }}, {{ "id": 2, {BOX} }}"#, layer(2));
+        from_nodes("[1]", &fine).unwrap();
     }
 }

@@ -3,6 +3,7 @@
 //! A snapshot is fully resolved: transforms are in output pixels, animations
 //! are evaluated, colours are linear. The renderer only has to draw it.
 
+use glam::Vec2;
 use serde::{Deserialize, Serialize};
 use walrus_core::{Affine2, Color, RectF, SizeU};
 
@@ -45,12 +46,100 @@ pub struct Quad {
     pub blend: BlendMode,
 }
 
+/// How a mask's coverage combines with the coverage of the masks before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskMode {
+    /// Union: covered where either covers.
+    #[default]
+    Add,
+    /// Removes this mask's coverage.
+    Subtract,
+    /// Keeps only what both cover.
+    Intersect,
+    /// Covered where exactly one covers.
+    Difference,
+}
+
+/// Which part of an image or layer becomes coverage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskChannel {
+    #[default]
+    Alpha,
+    /// Brightness (as seen on screen, over black): white covers, black does not.
+    Luminance,
+}
+
+/// The outline of a shape mask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskShape {
+    /// A rectangle, with rounded corners when it has a radius.
+    #[default]
+    Rectangle,
+    Ellipse,
+}
+
+/// Where a mask's coverage comes from, resolved to output pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MaskSource {
+    /// A shape filling the box `[0, size]` of its local space.
+    Shape {
+        shape: MaskShape,
+        /// Local units to output pixels.
+        to_output: Affine2,
+        size: Vec2,
+        /// Corner radius (rectangles), local units.
+        radius: f32,
+        /// Width of the soft edge, centred on the outline, local units.
+        feather: f32,
+    },
+    /// Full coverage at `from`, none at `to` (local units), linearly along
+    /// the line between them, or by distance from `from` when `radial`.
+    Gradient { radial: bool, to_output: Affine2, from: Vec2, to: Vec2 },
+    /// A texture covering the unit square mapped by `to_output`; nothing
+    /// outside it.
+    Image { key: TextureKey, to_output: Affine2, uv: RectF, channel: MaskChannel },
+    /// What `items` draw (in output pixels).
+    Layer { items: Vec<DrawItem>, channel: MaskChannel },
+}
+
+/// One mask of a [`DrawItem::Masked`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mask {
+    pub source: MaskSource,
+    pub mode: MaskMode,
+    /// Scales this mask's coverage (after `invert`).
+    pub opacity: f32,
+    pub invert: bool,
+}
+
+impl Mask {
+    /// The coverage the stack starts from: nothing, unless the first mask
+    /// removes from or intersects with everything.
+    pub fn initial_coverage(masks: &[Mask]) -> f32 {
+        match masks.first().map(|m| m.mode) {
+            Some(MaskMode::Subtract | MaskMode::Intersect) => 1.0,
+            _ => 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawItem {
     Quad(Quad),
     /// Children are composited in isolation, then drawn as one layer.
     Group {
         items: Vec<DrawItem>,
+        opacity: f32,
+        blend: BlendMode,
+    },
+    /// Children are composited in isolation, multiplied by the coverage of
+    /// `masks` (folded in order), then drawn as one layer.
+    Masked {
+        items: Vec<DrawItem>,
+        masks: Vec<Mask>,
         opacity: f32,
         blend: BlendMode,
     },
@@ -83,7 +172,7 @@ impl DrawItem {
     pub fn blend(&self) -> BlendMode {
         match self {
             DrawItem::Quad(q) => q.blend,
-            DrawItem::Group { blend, .. } => *blend,
+            DrawItem::Group { blend, .. } | DrawItem::Masked { blend, .. } => *blend,
             DrawItem::Cached { .. } => BlendMode::Normal,
         }
     }

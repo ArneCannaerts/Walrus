@@ -1,9 +1,9 @@
 //! The runtime form of a scene: what the host loads.
 //!
 //! Compiling flattens the node tree into a pre-order array (each node knows
-//! where its subtree ends), drops hidden and disabled nodes, resolves asset
-//! paths, converts units (degrees to radians) and precomputes which subtrees
-//! can change over time. The result is stored as a small postcard file, so
+//! where its subtree ends), drops disabled nodes and hidden ones that no mask
+//! reads, resolves asset paths and mask references, converts units (degrees
+//! to radians) and precomputes which subtrees can change over time. The result is stored as a small postcard file, so
 //! the host never parses JSON and loading a scene is a single read.
 //!
 //! The binary cache is always rebuildable from `scene.json`; it is versioned
@@ -11,16 +11,16 @@
 //! mismatch simply means "compile again".
 
 use crate::SceneError;
-use crate::document::{Content, Node, NodeId, SceneDocument};
-use crate::snapshot::BlendMode;
+use crate::document::{Content, GradientKind, Mask, MaskSource, Node, NodeId, SceneDocument, Transform};
+use crate::snapshot::{BlendMode, MaskChannel, MaskMode, MaskShape};
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use walrus_core::{Animatable, Color, RectF};
 
 /// Bump whenever the compiled types change shape.
-pub const CACHE_VERSION: u32 = 2;
+pub const CACHE_VERSION: u32 = 3;
 const MAGIC: [u8; 4] = *b"WLSC";
 const HEADER_LEN: usize = 16;
 
@@ -53,10 +53,25 @@ pub enum AssetKind {
     Video,
 }
 
+impl AssetKind {
+    fn rank(self) -> u8 {
+        match self {
+            AssetKind::Image => 0,
+            AssetKind::AnimatedImage => 1,
+            AssetKind::Video => 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompiledNode {
     /// Index one past the last node of this subtree.
     pub end: u32,
+    /// Index of the enclosing group.
+    pub parent: Option<u32>,
+    /// Not drawn itself (hidden, or clipped to a hidden base); kept because a
+    /// layer mask reads it or something in its subtree.
+    pub hidden: bool,
     pub position: Animatable<Vec2>,
     pub anchor: Vec2,
     /// Radians.
@@ -67,8 +82,62 @@ pub struct CompiledNode {
     pub opacity: Animatable<f32>,
     pub blend: BlendMode,
     pub kind: Kind,
-    /// Whether anything in this subtree can change over time.
+    pub masks: Vec<CompiledMask>,
+    /// Whether anything in this subtree, or in what its masks read, can
+    /// change over time.
     pub animated: bool,
+}
+
+/// A mask with its transform split out like a node's (radians).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompiledMask {
+    pub source: CompiledMaskSource,
+    pub mode: MaskMode,
+    pub opacity: Animatable<f32>,
+    pub invert: bool,
+    pub position: Animatable<Vec2>,
+    pub anchor: Vec2,
+    pub rotation: Animatable<f32>,
+    pub scale: Animatable<Vec2>,
+    pub skew: Animatable<Vec2>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CompiledMaskSource {
+    Shape {
+        kind: MaskShape,
+        size: Vec2,
+        radius: Animatable<f32>,
+        feather: Animatable<f32>,
+    },
+    Gradient {
+        radial: bool,
+        from: Animatable<Vec2>,
+        to: Animatable<Vec2>,
+    },
+    Image {
+        asset: u32,
+        size: Option<Vec2>,
+        channel: MaskChannel,
+    },
+    /// `node` is the index of the node read.
+    Layer {
+        node: u32,
+        channel: MaskChannel,
+    },
+}
+
+impl CompiledMask {
+    fn is_animated(&self) -> bool {
+        let own = [self.opacity.is_constant(), self.position.is_constant(), self.rotation.is_constant()];
+        let more = [self.scale.is_constant(), self.skew.is_constant()];
+        let source = match &self.source {
+            CompiledMaskSource::Shape { radius, feather, .. } => radius.is_constant() && feather.is_constant(),
+            CompiledMaskSource::Gradient { from, to, .. } => from.is_constant() && to.is_constant(),
+            CompiledMaskSource::Image { .. } | CompiledMaskSource::Layer { .. } => true,
+        };
+        !(own.iter().chain(&more).all(|c| *c) && source)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -86,10 +155,24 @@ impl CompiledScene {
     pub fn compile(doc: &SceneDocument, scene_dir: &Path) -> Result<Self, SceneError> {
         doc.validate()?;
         let by_id: HashMap<NodeId, &Node> = doc.nodes.iter().map(|n| (n.id, n)).collect();
-        let mut c = Compiler { doc, by_id, scene_dir, assets: Vec::new(), asset_index: HashMap::new(), nodes: Vec::new() };
-        for id in &doc.root {
-            c.node(*id, 1.0);
-        }
+        // Nodes that layer masks read must be compiled even when hidden.
+        let read: HashSet<NodeId> =
+            doc.nodes.iter().filter(|n| n.enabled).flat_map(Node::mask_layers).filter(|id| by_id[id].enabled).collect();
+        let mut c = Compiler {
+            doc,
+            by_id,
+            scene_dir,
+            read,
+            leads_to_read: HashMap::new(),
+            assets: Vec::new(),
+            asset_index: HashMap::new(),
+            nodes: Vec::new(),
+            ids: Vec::new(),
+            pending: Vec::new(),
+            clipped: Vec::new(),
+        };
+        c.list(&doc.root, None, 1.0, false);
+        c.resolve();
         Ok(CompiledScene {
             canvas: Vec2::new(doc.canvas.width as f32, doc.canvas.height as f32),
             background: doc.canvas.background,
@@ -141,17 +224,63 @@ struct Compiler<'a> {
     doc: &'a SceneDocument,
     by_id: HashMap<NodeId, &'a Node>,
     scene_dir: &'a Path,
+    /// Nodes some enabled layer mask reads.
+    read: HashSet<NodeId>,
+    /// Memo: whether a node's subtree contains a node in `read`.
+    leads_to_read: HashMap<NodeId, bool>,
     assets: Vec<CompiledAsset>,
     asset_index: HashMap<crate::document::AssetId, u32>,
     nodes: Vec<CompiledNode>,
+    /// The document id of each compiled node.
+    ids: Vec<NodeId>,
+    /// Masks to resolve once every node has an index: (node index, mask
+    /// index in the node, node read).
+    pending: Vec<(usize, usize, NodeId)>,
+    /// Clipped nodes and their bases.
+    clipped: Vec<(usize, NodeId)>,
+}
+
+/// The layer mask that makes a clipped node show only where its base does.
+fn clip_mask(base: NodeId) -> Mask {
+    Mask {
+        source: MaskSource::Layer { node: base, channel: MaskChannel::Alpha },
+        mode: MaskMode::Intersect,
+        opacity: Animatable::Constant(1.0),
+        invert: false,
+        transform: Transform::default(),
+    }
 }
 
 impl Compiler<'_> {
-    /// Appends `id` and its subtree unless it can never be seen.
-    /// `scale_bound` is the largest scale the ancestors can apply.
-    fn node(&mut self, id: NodeId, scale_bound: f32) {
+    fn subtree_is_read(&mut self, id: NodeId) -> bool {
+        if let Some(&known) = self.leads_to_read.get(&id) {
+            return known;
+        }
         let n = self.by_id[&id];
-        if !n.enabled || !n.visible || n.opacity.max_by(|v| v) <= 0.0 {
+        let found = self.read.contains(&id) || n.content.children().iter().any(|c| self.subtree_is_read(*c));
+        self.leads_to_read.insert(id, found);
+        found
+    }
+
+    /// Compiles the nodes of one list (the root or a group's children).
+    fn list(&mut self, list: &[NodeId], parent: Option<u32>, scale_bound: f32, prune: bool) {
+        for (i, id) in list.iter().enumerate() {
+            let base = if self.by_id[id].clip { self.doc.clip_base(list, i) } else { None };
+            self.node(*id, parent, scale_bound, prune, base);
+        }
+    }
+
+    /// Appends `id` and its subtree unless it can never be seen or read.
+    /// `scale_bound` is the largest scale the ancestors can apply. With
+    /// `prune`, only subtrees a layer mask reads are kept (inside a hidden
+    /// group, the rest can never show). `base` is what a clipped node clips to.
+    fn node(&mut self, id: NodeId, parent: Option<u32>, scale_bound: f32, prune: bool, base: Option<NodeId>) {
+        let n = self.by_id[&id];
+        if !n.enabled {
+            return;
+        }
+        let invisible = !n.visible || n.opacity.max_by(|v| v) <= 0.0;
+        if (invisible || prune) && !self.subtree_is_read(id) {
             return;
         }
         let t = &n.transform;
@@ -172,6 +301,13 @@ impl Compiler<'_> {
                 Kind::Video { asset: self.asset(*asset, AssetKind::Video, *size, scale_bound), size: *size, crop: *crop }
             }
         };
+        let index = self.nodes.len();
+        if let Some(b) = base {
+            self.clipped.push((index, b));
+        }
+        let clip = base.map(clip_mask);
+        let masks: Vec<CompiledMask> =
+            n.masks.iter().chain(clip.as_ref()).enumerate().map(|(k, m)| self.mask(index, k, m, scale_bound)).collect();
         let own_animated = !(t.position.is_constant()
             && t.rotation.is_constant()
             && t.scale.is_constant()
@@ -181,11 +317,13 @@ impl Compiler<'_> {
                 Kind::Solid { color, .. } => !color.is_constant(),
                 Kind::AnimatedImage { .. } | Kind::Video { .. } => true,
                 Kind::Group | Kind::Image { .. } => false,
-            };
+            }
+            || masks.iter().any(CompiledMask::is_animated);
 
-        let index = self.nodes.len();
         self.nodes.push(CompiledNode {
             end: 0,
+            parent,
+            hidden: invisible,
             position: t.position.clone(),
             anchor: t.anchor,
             rotation: t.rotation.map(f32::to_radians),
@@ -194,16 +332,104 @@ impl Compiler<'_> {
             opacity: n.opacity.clone(),
             blend: n.blend,
             kind,
+            masks,
             animated: own_animated,
         });
-        for child in n.content.children() {
-            self.node(*child, scale_bound);
-        }
+        self.ids.push(id);
+        // A node a mask reads is drawn whole when it is read.
+        let prune_children = !self.read.contains(&id) && (prune || invisible);
+        self.list(n.content.children(), Some(index as u32), scale_bound, prune_children);
         let end = self.nodes.len();
         let subtree_animated = self.nodes[index + 1..end].iter().any(|c| c.animated);
         let me = &mut self.nodes[index];
         me.end = end as u32;
         me.animated |= subtree_animated;
+    }
+
+    fn mask(&mut self, node: usize, k: usize, m: &Mask, scale_bound: f32) -> CompiledMask {
+        let t = &m.transform;
+        let source = match &m.source {
+            MaskSource::Shape { kind, size, radius, feather } => {
+                CompiledMaskSource::Shape { kind: *kind, size: *size, radius: radius.clone(), feather: feather.clone() }
+            }
+            MaskSource::Gradient { kind, from, to } => {
+                CompiledMaskSource::Gradient { radial: *kind == GradientKind::Radial, from: from.clone(), to: to.clone() }
+            }
+            MaskSource::Image { asset, size, channel } => {
+                let bound = scale_bound * t.scale.max_by(|v| v.abs().max_element());
+                CompiledMaskSource::Image { asset: self.asset(*asset, AssetKind::Image, *size, bound), size: *size, channel: *channel }
+            }
+            MaskSource::Layer { node: read, channel } => {
+                self.pending.push((node, k, *read));
+                CompiledMaskSource::Layer { node: u32::MAX, channel: *channel }
+            }
+        };
+        CompiledMask {
+            source,
+            mode: m.mode,
+            opacity: m.opacity.clone(),
+            invert: m.invert,
+            position: t.position.clone(),
+            anchor: t.anchor,
+            rotation: t.rotation.map(f32::to_radians),
+            scale: t.scale.clone(),
+            skew: t.skew.map(|v| Vec2::new(v.x.to_radians(), v.y.to_radians())),
+        }
+    }
+
+    /// Points layer masks at node indices, drops masks that read disabled
+    /// nodes (those are ignored entirely), hides nodes clipped to a hidden
+    /// base, and marks nodes animated when what they read is.
+    fn resolve(&mut self) {
+        let index: HashMap<NodeId, u32> = self.ids.iter().enumerate().map(|(i, id)| (*id, i as u32)).collect();
+        let mut dropped: Vec<(usize, usize)> = Vec::new();
+        for &(node, k, read) in &self.pending {
+            match index.get(&read) {
+                Some(&i) => {
+                    if let CompiledMaskSource::Layer { node: target, .. } = &mut self.nodes[node].masks[k].source {
+                        *target = i;
+                    }
+                }
+                None => dropped.push((node, k)),
+            }
+        }
+        // Remove from the back so earlier indices stay valid.
+        dropped.sort_unstable();
+        for (node, k) in dropped.into_iter().rev() {
+            self.nodes[node].masks.remove(k);
+        }
+        // A clipped node shows only through its base: none, if the base
+        // does not show.
+        for &(node, base) in &self.clipped {
+            if index.get(&base).is_none_or(|&b| self.nodes[b as usize].hidden) {
+                self.nodes[node].hidden = true;
+            }
+        }
+        // What a node reads may animate; propagate until nothing changes
+        // (validation guarantees there are no loops).
+        loop {
+            let mut changed = false;
+            for i in 0..self.nodes.len() {
+                if self.nodes[i].animated {
+                    continue;
+                }
+                let reads_animated = self.nodes[i].masks.iter().any(|m| match m.source {
+                    CompiledMaskSource::Layer { node, .. } => self.nodes[node as usize].animated,
+                    _ => false,
+                });
+                if reads_animated {
+                    let mut at = Some(i as u32);
+                    while let Some(a) = at {
+                        self.nodes[a as usize].animated = true;
+                        at = self.nodes[a as usize].parent;
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     /// The index of asset `id`. Validation guarantees that a video asset is
@@ -213,7 +439,9 @@ impl Compiler<'_> {
         let extent = size.map(|s| s * scale_bound);
         if let Some(&i) = self.asset_index.get(&id) {
             let a = &mut self.assets[i as usize];
-            if kind == AssetKind::AnimatedImage {
+            // Video beats animated image beats still image: a mask that uses
+            // a file shown as animation elsewhere samples the animation.
+            if kind.rank() > a.kind.rank() {
                 a.kind = kind;
             }
             a.max_extent = match (a.max_extent, extent) {
@@ -286,6 +514,8 @@ mod tests {
             opacity: 1.0.into(),
             blend: BlendMode::Normal,
             content: Content::Image { asset: AssetId(1), size: Some(Vec2::new(100.0, 2000.0)), crop: None },
+            masks: Vec::new(),
+            clip: false,
         });
         doc.root.push(NodeId(4));
         let c = CompiledScene::compile(&doc, Path::new(".")).unwrap();
@@ -308,5 +538,83 @@ mod tests {
         let mut damaged = bytes.clone();
         damaged.truncate(bytes.len() - 3);
         assert_eq!(CompiledScene::from_bytes(&damaged, 42), None);
+    }
+
+    use crate::document::tests::from_nodes;
+
+    const BOX: &str = r##""content": { "type": "solid", "size": [10, 10], "color": "#ffffff" }"##;
+
+    fn compile(root: &str, nodes: &str) -> CompiledScene {
+        CompiledScene::compile(&from_nodes(root, nodes).unwrap(), Path::new(".")).unwrap()
+    }
+
+    #[test]
+    fn hidden_mattes_are_kept_and_referenced_by_index() {
+        let c = compile(
+            "[1, 2, 3]",
+            &format!(
+                r#"{{ "id": 1, "visible": false, {BOX} }},
+                   {{ "id": 2, "visible": false, "content": {{ "type": "image", "asset": 1 }} }},
+                   {{ "id": 3, {BOX}, "masks": [{{ "source": {{ "layer": {{ "node": 1 }} }} }}] }}"#
+            ),
+        );
+        // Node 2 is hidden and nothing reads it: dropped with its asset.
+        assert_eq!(c.nodes.len(), 2);
+        assert!(c.assets.is_empty());
+        assert!(c.nodes[0].hidden && !c.nodes[1].hidden);
+        assert!(matches!(c.nodes[1].masks[..], [CompiledMask { source: CompiledMaskSource::Layer { node: 0, .. }, .. }]));
+    }
+
+    #[test]
+    fn clips_become_intersect_masks_on_their_base() {
+        let c = compile(
+            "[1, 2, 3]",
+            &format!(r#"{{ "id": 1, {BOX} }}, {{ "id": 2, "clip": true, {BOX} }}, {{ "id": 3, "clip": true, {BOX} }}"#),
+        );
+        assert_eq!(c.nodes.len(), 3);
+        for n in &c.nodes[1..] {
+            assert!(matches!(
+                n.masks[..],
+                [CompiledMask {
+                    source: CompiledMaskSource::Layer { node: 0, channel: MaskChannel::Alpha },
+                    mode: MaskMode::Intersect,
+                    invert: false,
+                    ..
+                }]
+            ));
+        }
+
+        // Clipped to a hidden base: nothing to show, so nothing is drawn.
+        let c = compile("[1, 2]", &format!(r#"{{ "id": 1, "visible": false, {BOX} }}, {{ "id": 2, "clip": true, {BOX} }}"#));
+        assert!(c.nodes.iter().all(|n| n.hidden));
+    }
+
+    #[test]
+    fn masks_on_disabled_nodes_are_dropped() {
+        let c = compile(
+            "[1, 2]",
+            &format!(
+                r#"{{ "id": 1, "enabled": false, {BOX} }}, {{ "id": 2, {BOX}, "masks": [{{ "source": {{ "layer": {{ "node": 1 }} }} }}] }}"#
+            ),
+        );
+        assert_eq!(c.nodes.len(), 1);
+        assert!(c.nodes[0].masks.is_empty());
+    }
+
+    #[test]
+    fn animated_mattes_animate_what_they_mask() {
+        let fading = r#""opacity": { "keyframes": [{ "time": 0, "value": 0 }, { "time": 1, "value": 1 }] }"#;
+        let c = compile(
+            "[1, 2, 3]",
+            &format!(
+                r#"{{ "id": 1, "content": {{ "type": "group", "children": [4] }} }},
+                   {{ "id": 2, "visible": false, {BOX}, {fading} }},
+                   {{ "id": 3, {BOX} }},
+                   {{ "id": 4, {BOX}, "masks": [{{ "source": {{ "layer": {{ "node": 2 }} }} }}] }}"#
+            ),
+        );
+        // Pre-order: 1, 4, 2, 3.
+        assert!(c.nodes[0].animated && c.nodes[1].animated && c.nodes[2].animated && !c.nodes[3].animated);
+        assert!(c.is_animated());
     }
 }

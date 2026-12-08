@@ -214,3 +214,18 @@ fn scene_next_change_matches_the_animation() {
     assert_eq!(evaluate(&scene, 0.5, &view, &Fixtures(&scene)).next_change, NextChange::Continuous);
     assert_eq!(evaluate(&scene, 1.5, &view, &Fixtures(&scene)).next_change, NextChange::At(2.0));
 }
+
+#[test]
+fn shape_and_gradient_masks() {
+    golden("mask_shapes", 0.0);
+}
+
+#[test]
+fn mask_modes() {
+    golden("mask_modes", 0.0);
+}
+
+#[test]
+fn image_and_layer_masks_and_clipping() {
+    golden("mask_sources", 0.0);
+}

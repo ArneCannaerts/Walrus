@@ -6,14 +6,17 @@
 //!
 //! Groups are isolated (drawn into their own layer) only when the result
 //! would differ otherwise: opacity below 1 over more than one item, or a
-//! blend mode other than normal. Runs of top-level nodes that never change
+//! blend mode other than normal. Masked nodes are always isolated
+//! ([`DrawItem::Masked`]); their masks are resolved to output pixels here, and
+//! layer masks carry the draw items of the node they read. Runs of top-level nodes that never change
 //! are wrapped in [`DrawItem::Cached`] when the rest of the scene animates,
 //! so a "static background + animated clock" frame costs one textured quad
 //! plus the clock.
 
-use crate::compiled::{CompiledNode, CompiledScene, Kind};
-use crate::snapshot::{BlendMode, CacheKey, DrawItem, FrameSnapshot, Quad, QuadSource, TextureKey, Wrap};
+use crate::compiled::{AssetKind, CompiledMask, CompiledMaskSource, CompiledNode, CompiledScene, Kind};
+use crate::snapshot::{BlendMode, CacheKey, DrawItem, FrameSnapshot, Mask, MaskSource, Quad, QuadSource, TextureKey, Wrap};
 use glam::{Mat3, Vec2, Vec3};
+use walrus_core::Animatable;
 use walrus_core::{Affine2, Color, FitMode, FocalPoint, NextChange, RectF, SizeU, fit_source};
 
 /// A texture the host has ready for an asset.
@@ -88,6 +91,7 @@ pub fn evaluate(scene: &CompiledScene, t: f64, view: &View, resources: &dyn Reso
     let mut ev = Evaluator {
         scene,
         t,
+        root: view.canvas_to_output.0,
         resources,
         bounds: RectF::new(0.0, 0.0, view.size.width as f32, view.size.height as f32),
         next: NextChange::Never,
@@ -163,6 +167,8 @@ impl Run {
 struct Evaluator<'a> {
     scene: &'a CompiledScene,
     t: f64,
+    /// Canvas to output pixels.
+    root: Mat3,
     resources: &'a dyn Resources,
     /// The output in pixels, for culling.
     bounds: RectF,
@@ -177,31 +183,48 @@ impl Evaluator<'_> {
 
     /// Appends what node `i` draws, in the space given by `parent`.
     fn node(&mut self, i: usize, parent: Mat3, out: &mut Vec<DrawItem>) {
+        if !self.scene.nodes[i].hidden {
+            self.draw_node(i, parent, out);
+        }
+    }
+
+    /// Like [`Self::node`], also for a hidden node (when a mask reads it).
+    fn draw_node(&mut self, i: usize, parent: Mat3, out: &mut Vec<DrawItem>) {
         let n = &self.scene.nodes[i];
         let t = self.t;
-        for c in
-            [n.position.next_change(t), n.rotation.next_change(t), n.scale.next_change(t), n.skew.next_change(t), n.opacity.next_change(t)]
-        {
-            self.watch(c);
-        }
+        self.watch_placement(&n.position, &n.rotation, &n.scale, &n.skew);
+        self.watch(n.opacity.next_change(t));
         let opacity = n.opacity.value_at(t).clamp(0.0, 1.0);
         if opacity <= 0.0 {
             // Invisible right now; the opacity track says when that ends.
             return;
         }
-        match &n.kind {
-            Kind::Group => self.group(i, n, parent * local_matrix(n, t, Vec2::ZERO), opacity, out),
+        // A masked node draws its content plainly into an isolated layer;
+        // its opacity and blend mode apply when that layer is composited.
+        let masked = !n.masks.is_empty();
+        let (opacity_inside, blend_inside) = if masked { (1.0, BlendMode::Normal) } else { (opacity, n.blend) };
+        let mut content = Vec::new();
+        let target = if masked { &mut content } else { &mut *out };
+        let local = |size| parent * local_matrix(n, t, size);
+        let node_space = match &n.kind {
+            Kind::Group => {
+                let m = local(Vec2::ZERO);
+                self.group(i, n, m, opacity_inside, blend_inside, target);
+                m
+            }
             Kind::Solid { size, color } => {
                 self.watch(color.next_change(t));
                 let source = QuadSource::Solid(color.value_at(t));
-                self.quad(parent * local_matrix(n, t, *size), *size, source, RectF::UNIT, opacity, n.blend, out);
+                let m = local(*size);
+                self.quad(m, *size, source, RectF::UNIT, opacity_inside, blend_inside, target);
+                m
             }
             Kind::Image { asset, size, crop } => {
                 let Some(tex) = self.resources.image(*asset) else {
                     self.incomplete = true;
                     return;
                 };
-                self.texture(n, parent, tex, *size, *crop, opacity, out);
+                self.texture(n, parent, tex, *size, *crop, opacity_inside, blend_inside, target)
             }
             Kind::AnimatedImage { asset, size, crop, speed } => {
                 let rate = *speed as f64;
@@ -210,7 +233,7 @@ impl Evaluator<'_> {
                     return;
                 };
                 self.watch(next.from_local(0.0, rate));
-                self.texture(n, parent, tex, *size, *crop, opacity, out);
+                self.texture(n, parent, tex, *size, *crop, opacity_inside, blend_inside, target)
             }
             Kind::Video { asset, size, crop } => {
                 let Some((tex, next)) = self.resources.video_frame(*asset, t) else {
@@ -218,11 +241,122 @@ impl Evaluator<'_> {
                     return;
                 };
                 self.watch(next);
-                self.texture(n, parent, tex, *size, *crop, opacity, out);
+                self.texture(n, parent, tex, *size, *crop, opacity_inside, blend_inside, target)
+            }
+        };
+        if !masked || content.is_empty() {
+            return;
+        }
+        // Without all of its masks the node would show where it should not;
+        // it waits for them like for its own textures.
+        if let Some(masks) = self.masks(n, node_space) {
+            out.push(DrawItem::Masked { items: content, masks, opacity, blend: n.blend });
+        }
+    }
+
+    fn watch_placement(
+        &mut self,
+        position: &Animatable<Vec2>,
+        rotation: &Animatable<f32>,
+        scale: &Animatable<Vec2>,
+        skew: &Animatable<Vec2>,
+    ) {
+        let t = self.t;
+        for c in [position.next_change(t), rotation.next_change(t), scale.next_change(t), skew.next_change(t)] {
+            self.watch(c);
+        }
+    }
+
+    /// Resolves `n`'s masks; `node_space` maps the node's space to output
+    /// pixels. `None` (and `incomplete`) if a texture a mask needs is not ready.
+    fn masks(&mut self, n: &CompiledNode, node_space: Mat3) -> Option<Vec<Mask>> {
+        let t = self.t;
+        let mut masks = Vec::with_capacity(n.masks.len());
+        for m in &n.masks {
+            self.watch_placement(&m.position, &m.rotation, &m.scale, &m.skew);
+            self.watch(m.opacity.next_change(t));
+            let place = |size| Affine2(node_space * mask_matrix(m, t, size));
+            let source = match &m.source {
+                CompiledMaskSource::Shape { kind, size, radius, feather } => {
+                    self.watch(radius.next_change(t));
+                    self.watch(feather.next_change(t));
+                    MaskSource::Shape {
+                        shape: *kind,
+                        to_output: place(*size),
+                        size: *size,
+                        radius: radius.value_at(t).max(0.0),
+                        feather: feather.value_at(t).max(0.0),
+                    }
+                }
+                CompiledMaskSource::Gradient { radial, from, to } => {
+                    self.watch(from.next_change(t));
+                    self.watch(to.next_change(t));
+                    MaskSource::Gradient { radial: *radial, to_output: place(Vec2::ZERO), from: from.value_at(t), to: to.value_at(t) }
+                }
+                CompiledMaskSource::Image { asset, size, channel } => {
+                    let tex = self.mask_texture(*asset)?;
+                    let size = size.unwrap_or(tex.source_size);
+                    let to_output = Affine2(place(size).0 * Mat3::from_scale(size));
+                    MaskSource::Image { key: tex.key, to_output, uv: RectF::UNIT, channel: *channel }
+                }
+                CompiledMaskSource::Layer { node, channel } => {
+                    let node = *node as usize;
+                    let parent = self.parent_space(node);
+                    let earlier = std::mem::replace(&mut self.incomplete, false);
+                    let mut items = Vec::new();
+                    self.draw_node(node, parent, &mut items);
+                    let missing = self.incomplete;
+                    self.incomplete |= earlier;
+                    if missing {
+                        return None;
+                    }
+                    MaskSource::Layer { items, channel: *channel }
+                }
+            };
+            masks.push(Mask { source, mode: m.mode, opacity: m.opacity.value_at(t).clamp(0.0, 1.0), invert: m.invert });
+        }
+        Some(masks)
+    }
+
+    /// The texture of an image mask, on whatever clock the asset runs.
+    fn mask_texture(&mut self, asset: u32) -> Option<Texture> {
+        let t = self.t;
+        let frame = match self.scene.assets.get(asset as usize)?.kind {
+            AssetKind::Image => self.resources.image(asset).map(|tex| (tex, NextChange::Never)),
+            AssetKind::AnimatedImage => self.resources.animated_frame(asset, t),
+            AssetKind::Video => self.resources.video_frame(asset, t),
+        };
+        match frame {
+            Some((tex, next)) => {
+                self.watch(next);
+                Some(tex)
+            }
+            None => {
+                self.incomplete = true;
+                None
             }
         }
     }
 
+    /// Maps the space of node `i`'s parent to output pixels (through every
+    /// enclosing group's transform).
+    fn parent_space(&mut self, i: usize) -> Mat3 {
+        let mut chain = Vec::new();
+        let mut at = self.scene.nodes[i].parent;
+        while let Some(p) = at {
+            chain.push(p as usize);
+            at = self.scene.nodes[p as usize].parent;
+        }
+        let mut m = self.root;
+        for &g in chain.iter().rev() {
+            let n = &self.scene.nodes[g];
+            self.watch_placement(&n.position, &n.rotation, &n.scale, &n.skew);
+            m *= local_matrix(n, self.t, Vec2::ZERO);
+        }
+        m
+    }
+
+    /// Draws a texture node and returns its content box's space.
     #[allow(clippy::too_many_arguments)]
     fn texture(
         &mut self,
@@ -232,8 +366,9 @@ impl Evaluator<'_> {
         size: Option<Vec2>,
         crop: Option<RectF>,
         opacity: f32,
+        blend: BlendMode,
         out: &mut Vec<DrawItem>,
-    ) {
+    ) -> Mat3 {
         let src = tex.source_size.max(Vec2::ONE);
         let (uv, natural) = match crop {
             Some(c) => (RectF::new(c.x / src.x, c.y / src.y, c.width / src.x, c.height / src.y), c.size()),
@@ -241,7 +376,9 @@ impl Evaluator<'_> {
         };
         let size = size.unwrap_or(natural);
         let source = QuadSource::Texture { key: tex.key, wrap: Wrap::Clamp };
-        self.quad(parent * local_matrix(n, self.t, size), size, source, uv, opacity, n.blend, out);
+        let m = parent * local_matrix(n, self.t, size);
+        self.quad(m, size, source, uv, opacity, blend, out);
+        m
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -253,7 +390,7 @@ impl Evaluator<'_> {
         out.push(DrawItem::Quad(Quad { source, transform, uv, opacity, blend }));
     }
 
-    fn group(&mut self, i: usize, n: &CompiledNode, m: Mat3, opacity: f32, out: &mut Vec<DrawItem>) {
+    fn group(&mut self, i: usize, n: &CompiledNode, m: Mat3, opacity: f32, blend: BlendMode, out: &mut Vec<DrawItem>) {
         let mut children = Vec::new();
         let mut c = i + 1;
         while c < n.end as usize {
@@ -263,38 +400,44 @@ impl Evaluator<'_> {
         if children.is_empty() {
             return;
         }
-        if n.blend == BlendMode::Normal && opacity >= 1.0 {
+        if blend == BlendMode::Normal && opacity >= 1.0 {
             // Nothing to isolate: the children draw straight into the parent.
             out.extend(children);
             return;
         }
-        if n.blend == BlendMode::Normal && children.len() == 1 {
+        if blend == BlendMode::Normal && children.len() == 1 {
             // One normally blended item: the group's opacity can be applied
             // to it directly instead of through a layer.
             match &mut children[0] {
                 DrawItem::Quad(q) if q.blend == BlendMode::Normal => q.opacity *= opacity,
-                DrawItem::Group { opacity: o, blend: BlendMode::Normal, .. } => *o *= opacity,
+                DrawItem::Group { opacity: o, blend: BlendMode::Normal, .. }
+                | DrawItem::Masked { opacity: o, blend: BlendMode::Normal, .. } => *o *= opacity,
                 _ => {
-                    out.push(DrawItem::Group { items: children, opacity, blend: n.blend });
+                    out.push(DrawItem::Group { items: children, opacity, blend });
                     return;
                 }
             }
             out.extend(children);
             return;
         }
-        out.push(DrawItem::Group { items: children, opacity, blend: n.blend });
+        out.push(DrawItem::Group { items: children, opacity, blend });
     }
 }
 
-/// `translate(position) * rotate * skew * scale * translate(-anchor * size)`.
+/// A node's box of `size` in its parent's space.
 fn local_matrix(n: &CompiledNode, t: f64, size: Vec2) -> Mat3 {
-    let skew = n.skew.value_at(t);
+    placement(n.position.value_at(t), n.rotation.value_at(t), n.scale.value_at(t), n.skew.value_at(t), n.anchor, size)
+}
+
+/// A mask's box of `size` in its node's space.
+fn mask_matrix(m: &CompiledMask, t: f64, size: Vec2) -> Mat3 {
+    placement(m.position.value_at(t), m.rotation.value_at(t), m.scale.value_at(t), m.skew.value_at(t), m.anchor, size)
+}
+
+/// `translate(position) * rotate * skew * scale * translate(-anchor * size)`.
+fn placement(position: Vec2, rotation: f32, scale: Vec2, skew: Vec2, anchor: Vec2, size: Vec2) -> Mat3 {
     let skew = Mat3::from_cols(Vec3::new(1.0, skew.y.tan(), 0.0), Vec3::new(skew.x.tan(), 1.0, 0.0), Vec3::Z);
-    Mat3::from_translation(n.position.value_at(t))
-        * Mat3::from_angle(n.rotation.value_at(t))
-        * skew
-        * Mat3::from_scale(n.scale.value_at(t))
-        * Mat3::from_translation(-n.anchor * size)
+    Mat3::from_translation(position) * Mat3::from_angle(rotation) * skew * Mat3::from_scale(scale) * Mat3::from_translation(-anchor * size)
 }
 
 #[cfg(test)]
@@ -334,17 +477,7 @@ mod tests {
     }
 
     fn node(id: u32, transform: Transform, content: Content) -> Node {
-        Node {
-            id: NodeId(id),
-            name: String::new(),
-            enabled: true,
-            visible: true,
-            locked: false,
-            transform,
-            opacity: 1.0.into(),
-            blend: BlendMode::Normal,
-            content,
-        }
+        Node { transform, ..Node::new(NodeId(id), content) }
     }
 
     fn solid(id: u32, pos: Vec2, size: Vec2) -> Node {
@@ -571,5 +704,73 @@ mod tests {
         let v = View::fit(canvas, SizeU::new(1080, 1920), FitMode::Contain, FocalPoint::CENTER);
         let top_left = v.canvas_to_output.transform_point(Vec2::ZERO);
         assert!((top_left - Vec2::new(0.0, (1920.0 - 607.5) / 2.0)).length() < 1e-2);
+    }
+
+    fn masked_scene(root: &str, nodes: &str) -> CompiledScene {
+        CompiledScene::compile(&crate::document::tests::from_nodes(root, nodes).unwrap(), Path::new(".")).unwrap()
+    }
+
+    const BOX: &str = r##""transform": { "position": [10, 20], "anchor": [0, 0] }, "content": { "type": "solid", "size": [10, 10], "color": "#ffffff" }"##;
+
+    #[test]
+    fn masked_nodes_draw_their_content_inside_a_masked_item() {
+        let scene = masked_scene(
+            "[1]",
+            &format!(
+                r#"{{ "id": 1, {BOX}, "opacity": 0.5, "blend": "screen", "masks": [
+                     {{ "source": {{ "shape": {{ "kind": "ellipse", "size": [4, 2] }} }}, "transform": {{ "position": [5, 5] }}, "mode": "subtract" }}] }}"#
+            ),
+        );
+        let items = evaluate(&scene, 0.0, &identity_view(), &Ready).snapshot.items;
+        let [DrawItem::Masked { items, masks, opacity, blend }] = &items[..] else { panic!("{items:?}") };
+        assert_eq!((*opacity, *blend), (0.5, BlendMode::Screen));
+        // The content itself is drawn plainly; opacity and blend apply to the result.
+        assert!(matches!(&items[..], [DrawItem::Quad(q)] if q.opacity == 1.0 && q.blend == BlendMode::Normal));
+        let [Mask { source: MaskSource::Shape { to_output, size, .. }, mode: crate::snapshot::MaskMode::Subtract, .. }] = &masks[..] else {
+            panic!("{masks:?}")
+        };
+        assert_eq!(*size, Vec2::new(4.0, 2.0));
+        // Centred on (5, 5) of the box at (10, 20).
+        assert!((to_output.transform_point(Vec2::ZERO) - Vec2::new(13.0, 24.0)).length() < 1e-4);
+        assert!((to_output.transform_point(*size) - Vec2::new(17.0, 26.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn hidden_mattes_only_show_through_masks() {
+        let scene = masked_scene(
+            "[1, 2]",
+            &format!(
+                r#"{{ "id": 1, "visible": false, {BOX} }}, {{ "id": 2, {BOX}, "masks": [{{ "source": {{ "layer": {{ "node": 1, "channel": "luminance" }} }} }}] }}"#
+            ),
+        );
+        let items = evaluate(&scene, 0.0, &identity_view(), &Ready).snapshot.items;
+        let [DrawItem::Masked { masks, .. }] = &items[..] else { panic!("{items:?}") };
+        assert!(matches!(
+            &masks[..],
+            [Mask { source: MaskSource::Layer { items, channel: crate::snapshot::MaskChannel::Luminance }, .. }] if quads(items).len() == 1
+        ));
+    }
+
+    #[test]
+    fn clipped_layers_are_masked_by_their_base() {
+        let scene = masked_scene("[1, 2]", &format!(r#"{{ "id": 1, {BOX} }}, {{ "id": 2, "clip": true, {BOX} }}"#));
+        let items = evaluate(&scene, 0.0, &identity_view(), &Ready).snapshot.items;
+        let [DrawItem::Quad(_), DrawItem::Masked { masks, .. }] = &items[..] else { panic!("{items:?}") };
+        assert!(matches!(
+            &masks[..],
+            [Mask { source: MaskSource::Layer { items, .. }, mode: crate::snapshot::MaskMode::Intersect, .. }] if quads(items).len() == 1
+        ));
+    }
+
+    #[test]
+    fn animated_mattes_schedule_the_masked_node() {
+        let scene = masked_scene(
+            "[1, 2]",
+            &format!(
+                r#"{{ "id": 1, "visible": false, {BOX}, "opacity": {{ "keyframes": [{{ "time": 0, "value": 0 }}, {{ "time": 1, "value": 1 }}] }} }},
+                   {{ "id": 2, {BOX}, "masks": [{{ "source": {{ "layer": {{ "node": 1 }} }} }}] }}"#
+            ),
+        );
+        assert_eq!(evaluate(&scene, 0.5, &identity_view(), &Ready).next_change, NextChange::Continuous);
     }
 }

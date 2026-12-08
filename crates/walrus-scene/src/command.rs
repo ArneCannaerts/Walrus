@@ -6,7 +6,7 @@
 //! and leaves the document unchanged.
 
 use crate::SceneError;
-use crate::document::{Asset, AssetId, Canvas, Content, Node, NodeId, SceneDocument};
+use crate::document::{Asset, AssetId, Canvas, Content, MaskSource, Node, NodeId, SceneDocument};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -126,7 +126,7 @@ impl Command {
                 Ok(Command::RemoveAsset { id })
             }
             Command::RemoveAsset { id } => {
-                if let Some(user) = doc.nodes.iter().find(|n| n.content.asset() == Some(id)) {
+                if let Some(user) = doc.nodes.iter().find(|n| n.assets().any(|a| a == id)) {
                     return Err(invalid(format!("{id} is still used by {}", user.id)));
                 }
                 let i = doc.assets.iter().position(|a| a.id == id).ok_or_else(|| invalid(format!("{id} does not exist")))?;
@@ -155,6 +155,15 @@ impl Command {
                 if let Content::Group { children } = &mut n.content {
                     for c in children.iter_mut() {
                         *c = renamed[c];
+                    }
+                }
+                // Masks that read a node inside the copy read its copy;
+                // masks that read a node outside keep reading it.
+                for m in &mut n.masks {
+                    if let MaskSource::Layer { node, .. } = &mut m.source
+                        && let Some(new) = renamed.get(node)
+                    {
+                        *node = *new;
                     }
                 }
                 n
@@ -283,6 +292,8 @@ mod tests {
             opacity: 1.0.into(),
             blend: BlendMode::Normal,
             content: Content::Solid { size: Vec2::ONE, color: Color::WHITE.into() },
+            masks: Vec::new(),
+            clip: false,
         }
     }
 

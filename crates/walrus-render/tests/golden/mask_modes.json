@@ -1,0 +1,30 @@
+{
+  "format_version": 1,
+  "name": "Mask modes: two circles added, subtracted, intersected, differenced; single subtract, intersect, difference; translucent masks added",
+  "canvas": { "width": 192, "height": 96, "background": "#1a1a1a" },
+  "assets": [],
+  "root": [1, 2, 3, 4, 5, 6, 7, 8],
+  "nodes": [
+    { "id": 1, "transform": { "position": [4, 4], "anchor": [0, 0] }, "content": { "type": "solid", "size": [40, 40], "color": "#40c0ff" },
+      "masks": [{ "source": { "shape": { "kind": "ellipse", "size": [26, 26] } }, "transform": { "position": [14, 20] } },
+                { "source": { "shape": { "kind": "ellipse", "size": [26, 26] } }, "transform": { "position": [26, 20] } }] },
+    { "id": 2, "transform": { "position": [52, 4], "anchor": [0, 0] }, "content": { "type": "solid", "size": [40, 40], "color": "#40c0ff" },
+      "masks": [{ "source": { "shape": { "kind": "ellipse", "size": [26, 26] } }, "transform": { "position": [14, 20] } },
+                { "source": { "shape": { "kind": "ellipse", "size": [26, 26] } }, "mode": "subtract", "transform": { "position": [26, 20] } }] },
+    { "id": 3, "transform": { "position": [100, 4], "anchor": [0, 0] }, "content": { "type": "solid", "size": [40, 40], "color": "#40c0ff" },
+      "masks": [{ "source": { "shape": { "kind": "ellipse", "size": [26, 26] } }, "transform": { "position": [14, 20] } },
+                { "source": { "shape": { "kind": "ellipse", "size": [26, 26] } }, "mode": "intersect", "transform": { "position": [26, 20] } }] },
+    { "id": 4, "transform": { "position": [148, 4], "anchor": [0, 0] }, "content": { "type": "solid", "size": [40, 40], "color": "#40c0ff" },
+      "masks": [{ "source": { "shape": { "kind": "ellipse", "size": [26, 26] } }, "transform": { "position": [14, 20] } },
+                { "source": { "shape": { "kind": "ellipse", "size": [26, 26] } }, "mode": "difference", "transform": { "position": [26, 20] } }] },
+    { "id": 5, "transform": { "position": [4, 52], "anchor": [0, 0] }, "content": { "type": "solid", "size": [40, 40], "color": "#ff8040" },
+      "masks": [{ "source": { "shape": { "kind": "ellipse", "size": [26, 26] } }, "mode": "subtract", "transform": { "position": [20, 20] } }] },
+    { "id": 6, "transform": { "position": [52, 52], "anchor": [0, 0] }, "content": { "type": "solid", "size": [40, 40], "color": "#ff8040" },
+      "masks": [{ "source": { "shape": { "kind": "rectangle", "size": [26, 26] } }, "mode": "intersect", "transform": { "position": [20, 20] } }] },
+    { "id": 7, "transform": { "position": [100, 52], "anchor": [0, 0] }, "content": { "type": "solid", "size": [40, 40], "color": "#ff8040" },
+      "masks": [{ "source": { "shape": { "kind": "rectangle", "size": [26, 26] } }, "mode": "difference", "transform": { "position": [20, 20] } }] },
+    { "id": 8, "transform": { "position": [148, 52], "anchor": [0, 0] }, "content": { "type": "solid", "size": [40, 40], "color": "#ff8040" },
+      "masks": [{ "source": { "shape": { "kind": "rectangle", "size": [26, 40] } }, "opacity": 0.5, "transform": { "position": [13, 20] } },
+                { "source": { "shape": { "kind": "rectangle", "size": [26, 40] } }, "opacity": 0.5, "transform": { "position": [27, 20] } }] }
+  ]
+}

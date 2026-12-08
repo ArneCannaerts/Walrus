@@ -6,6 +6,7 @@
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 use walrus_core::{Affine2, Color, RectF, SizeU};
+pub use walrus_text::{GlyphKey, PlacedGlyph};
 
 /// Identifies a GPU texture the renderer holds (decoded image, video stream, ...).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -126,9 +127,26 @@ impl Mask {
     }
 }
 
+/// Glyphs of one text node, each drawn from the renderer's glyph atlas.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphRun {
+    /// Pen positions in run pixels (glyph images are placed around them).
+    pub glyphs: Vec<PlacedGlyph>,
+    /// Run pixels to output pixels; the identity when the text is drawn at
+    /// the size it was rasterized for, so glyphs land on whole pixels.
+    pub transform: Affine2,
+    /// Linear, straight alpha (colour glyphs ignore all but its alpha).
+    pub color: Color,
+    pub opacity: f32,
+    pub blend: BlendMode,
+    /// Where the glyphs can draw, in output pixels.
+    pub bounds: RectF,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawItem {
     Quad(Quad),
+    Glyphs(GlyphRun),
     /// Children are composited in isolation, then drawn as one layer.
     Group {
         items: Vec<DrawItem>,
@@ -172,6 +190,7 @@ impl DrawItem {
     pub fn blend(&self) -> BlendMode {
         match self {
             DrawItem::Quad(q) => q.blend,
+            DrawItem::Glyphs(g) => g.blend,
             DrawItem::Group { blend, .. } | DrawItem::Masked { blend, .. } => *blend,
             DrawItem::Cached { .. } => BlendMode::Normal,
         }

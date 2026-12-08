@@ -143,7 +143,7 @@ impl Node {
 
     /// Every asset the node uses: its content's and its masks'.
     pub fn assets(&self) -> impl Iterator<Item = AssetId> + '_ {
-        self.content.asset().into_iter().chain(self.mask_images())
+        self.content.asset().into_iter().chain(self.content.font()).chain(self.mask_images())
     }
 
     /// Assets the node's image masks use.
@@ -367,7 +367,75 @@ pub enum Content {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         crop: Option<RectF>,
     },
+    /// Lines of text. The box is `width` wide (or as wide as the longest
+    /// line) and as tall as the lines.
+    Text {
+        text: String,
+        /// An installed family, `sans-serif`, `serif` or `monospace`; with
+        /// `font`, a family in that file.
+        #[serde(default = "sans_serif", skip_serializing_if = "is_sans_serif")]
+        family: String,
+        /// A font file in the scene's folder (`.ttf`, `.otf`, `.ttc`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font: Option<AssetId>,
+        /// 100 (thin) to 900 (black); 400 regular, 700 bold.
+        #[serde(default = "regular", skip_serializing_if = "is_regular")]
+        weight: u16,
+        #[serde(default, skip_serializing_if = "is_false")]
+        italic: bool,
+        /// Font size in canvas units.
+        size: f32,
+        #[serde(default = "white")]
+        color: Animatable<Color>,
+        #[serde(default, skip_serializing_if = "is_left")]
+        align: TextAlign,
+        /// Lines wrap at this width (canvas units); without it they break
+        /// only at newlines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f32>,
+        /// Distance between baselines as a multiple of `size`.
+        #[serde(default = "line_height", skip_serializing_if = "is_line_height")]
+        line_height: f32,
+    },
 }
+
+/// How lines line up in a text box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+fn sans_serif() -> String {
+    "sans-serif".into()
+}
+fn is_sans_serif(v: &String) -> bool {
+    v == "sans-serif"
+}
+fn regular() -> u16 {
+    400
+}
+fn is_regular(v: &u16) -> bool {
+    *v == 400
+}
+fn white() -> Animatable<Color> {
+    Animatable::Constant(Color::WHITE)
+}
+fn is_left(v: &TextAlign) -> bool {
+    *v == TextAlign::Left
+}
+fn line_height() -> f32 {
+    1.2
+}
+fn is_line_height(v: &f32) -> bool {
+    *v == 1.2
+}
+
+/// File extensions of font assets.
+pub const FONT_EXTENSIONS: [&str; 4] = ["ttf", "otf", "ttc", "otc"];
 
 fn one() -> f32 {
     1.0
@@ -384,9 +452,18 @@ impl Content {
         }
     }
 
+    /// The picture or video this content shows.
     pub fn asset(&self) -> Option<AssetId> {
         match self {
             Content::Image { asset, .. } | Content::AnimatedImage { asset, .. } | Content::Video { asset, .. } => Some(*asset),
+            _ => None,
+        }
+    }
+
+    /// The font file this content uses.
+    pub fn font(&self) -> Option<AssetId> {
+        match self {
+            Content::Text { font, .. } => *font,
             _ => None,
         }
     }
@@ -514,6 +591,23 @@ impl SceneDocument {
         if let Some(n) = self.nodes.iter().find(|n| videos.iter().any(|v| shows_as_picture(n, *v))) {
             return invalid(format!("{} shows a video asset as an image", n.id));
         }
+        // Fonts are font files, and nothing shows them as pictures.
+        let is_font = |id: AssetId| {
+            self.assets.iter().find(|a| a.id == id).is_some_and(|a| {
+                let ext = a.path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+                FONT_EXTENSIONS.contains(&ext.as_str())
+            })
+        };
+        for n in &self.nodes {
+            if let Some(f) = n.content.font()
+                && !is_font(f)
+            {
+                return invalid(format!("{}: {f} is not a font file (.ttf, .otf, .ttc)", n.id));
+            }
+            if let Some(a) = n.content.asset().into_iter().chain(n.mask_images()).find(|a| is_font(*a)) {
+                return invalid(format!("{} shows the font {a} as an image", n.id));
+            }
+        }
         Ok(())
     }
 }
@@ -632,6 +726,27 @@ fn validate_node(n: &Node, assets: &HashSet<AssetId>, nodes: &HashMap<NodeId, &N
                 positive(*s, "size")?;
             }
             crop_ok(crop)?;
+        }
+        Content::Text { font, weight, size, width, line_height, .. } => {
+            if let Some(f) = font
+                && !assets.contains(f)
+            {
+                return Err(format!("uses {f}, which is not defined"));
+            }
+            if !(size.is_finite() && *size > 0.0) {
+                return Err(format!("text size must be positive, got {size}"));
+            }
+            if !(1..=1000).contains(weight) {
+                return Err(format!("font weight must be 1 to 1000, got {weight}"));
+            }
+            if let Some(w) = width
+                && !(w.is_finite() && *w > 0.0)
+            {
+                return Err(format!("text width must be positive, got {w}"));
+            }
+            if !(line_height.is_finite() && *line_height > 0.0) {
+                return Err(format!("line height must be positive, got {line_height}"));
+            }
         }
     }
     if let Content::AnimatedImage { speed, .. } = n.content
@@ -878,5 +993,54 @@ pub(crate) mod tests {
         // A group masked by one of its children is fine: the child does not need the group.
         let fine = format!(r#"{{ "id": 1, "content": {{ "type": "group", "children": [2] }}, {} }}, {{ "id": 2, {BOX} }}"#, layer(2));
         from_nodes("[1]", &fine).unwrap();
+    }
+
+    /// A scene with a font asset (3) besides the picture (1) and video (2).
+    pub(crate) fn with_font(root: &str, nodes: &str) -> Result<SceneDocument, SceneError> {
+        SceneDocument::from_json(&format!(
+            r#"{{ "format_version": 1, "canvas": {{ "width": 100, "height": 100 }},
+                 "assets": [{{ "id": 1, "path": "a.png" }}, {{ "id": 2, "path": "v.mp4" }}, {{ "id": 3, "path": "fonts/Title.OTF" }}],
+                 "root": {root}, "nodes": [{nodes}] }}"#
+        ))
+    }
+
+    #[test]
+    fn text_round_trips_with_defaults_left_out() {
+        let doc = with_font("[1]", r#"{ "id": 1, "content": { "type": "text", "text": "Hi", "font": 3, "family": "Title", "size": 32, "align": "center", "width": 80 } }"#)
+            .unwrap();
+        let json = doc.to_json();
+        assert_eq!(SceneDocument::from_json(&json).unwrap(), doc);
+        for default in ["\"weight\"", "\"italic\"", "\"line_height\""] {
+            assert!(!json.contains(default), "{default} is left out: {json}");
+        }
+        // The colour is always written, so it is easy to find and change by hand.
+        assert!(json.contains("\"color\""));
+        let n = doc.node(NodeId(1)).unwrap();
+        assert_eq!(n.content.font(), Some(AssetId(3)));
+        assert_eq!(n.assets().collect::<Vec<_>>(), vec![AssetId(3)]);
+        let Content::Text { family, weight, color, line_height, .. } = &n.content else { panic!() };
+        assert_eq!((family.as_str(), *weight, *line_height), ("Title", 400, 1.2));
+        assert_eq!(*color, Color::WHITE.into());
+        // Without a family, the system's sans-serif face is used.
+        let plain = from_nodes("[1]", r#"{ "id": 1, "content": { "type": "text", "text": "Hi", "size": 10 } }"#).unwrap();
+        assert!(matches!(&plain.node(NodeId(1)).unwrap().content, Content::Text { family, .. } if family == "sans-serif"));
+    }
+
+    #[test]
+    fn text_values_and_fonts_are_checked() {
+        let text = |extra: &str| format!(r#"{{ "id": 1, "content": {{ "type": "text", "text": "Hi"{extra} }} }}"#);
+        let error = |nodes: &str| with_font("[1]", nodes).unwrap_err().to_string();
+        assert!(error(&text(r#", "size": 0"#)).contains("text size"));
+        assert!(error(&text(r#", "size": 10, "weight": 0"#)).contains("weight"));
+        assert!(error(&text(r#", "size": 10, "weight": 1001"#)).contains("weight"));
+        assert!(error(&text(r#", "size": 10, "width": -5"#)).contains("width"));
+        assert!(error(&text(r#", "size": 10, "line_height": 0"#)).contains("line height"));
+        assert!(error(&text(r#", "size": 10, "font": 9"#)).contains("not defined"));
+        assert!(error(&text(r#", "size": 10, "font": 1"#)).contains("not a font file"));
+        // A font is not a picture.
+        assert!(error(r#"{ "id": 1, "content": { "type": "image", "asset": 3 } }"#).contains("shows the font"));
+        let mask = r##"{ "id": 1, "content": { "type": "solid", "size": [5, 5], "color": "#ffffff" }, "masks": [{ "source": { "image": { "asset": 3 } } }] }"##;
+        assert!(error(mask).contains("shows the font"));
+        with_font("[1]", &text(r#", "size": 10, "font": 3, "weight": 700, "italic": true"#)).unwrap();
     }
 }

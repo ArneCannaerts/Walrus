@@ -13,11 +13,14 @@
 //! so a "static background + animated clock" frame costs one textured quad
 //! plus the clock.
 
-use crate::compiled::{AssetKind, CompiledMask, CompiledMaskSource, CompiledNode, CompiledScene, Kind};
-use crate::snapshot::{BlendMode, CacheKey, DrawItem, FrameSnapshot, Mask, MaskSource, Quad, QuadSource, TextureKey, Wrap};
+use crate::compiled::{AssetKind, CompiledMask, CompiledMaskSource, CompiledNode, CompiledScene, CompiledText, Kind};
+use crate::document::TextAlign;
+use crate::snapshot::{BlendMode, CacheKey, DrawItem, FrameSnapshot, GlyphRun, Mask, MaskSource, Quad, QuadSource, TextureKey, Wrap};
 use glam::{Mat3, Vec2, Vec3};
+use std::sync::Arc;
 use walrus_core::Animatable;
 use walrus_core::{Affine2, Color, FitMode, FocalPoint, NextChange, RectF, SizeU, fit_source};
+use walrus_text::{TextLayout, TextStyle};
 
 /// A texture the host has ready for an asset.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +42,12 @@ pub trait Resources {
     /// scene clock passed as `time`). Videos play on their own clock, shared
     /// by every output that shows them, so `time` only anchors the answer.
     fn video_frame(&self, asset: u32, time: f64) -> Option<(Texture, NextChange)>;
+    /// `text` laid out in `style` (pixels), or `None` while fonts are still
+    /// loading. The default has no text engine.
+    fn text_layout(&self, text: &str, style: &TextStyle) -> Option<Arc<TextLayout>> {
+        let _ = (text, style);
+        None
+    }
 }
 
 /// Where and how a scene is shown.
@@ -243,6 +252,10 @@ impl Evaluator<'_> {
                 self.watch(next);
                 self.texture(n, parent, tex, *size, *crop, opacity_inside, blend_inside, target)
             }
+            Kind::Text(text) => match self.text(n, parent, text, opacity_inside, blend_inside, target) {
+                Some(m) => m,
+                None => return,
+            },
         };
         if !masked || content.is_empty() {
             return;
@@ -325,6 +338,8 @@ impl Evaluator<'_> {
             AssetKind::Image => self.resources.image(asset).map(|tex| (tex, NextChange::Never)),
             AssetKind::AnimatedImage => self.resources.animated_frame(asset, t),
             AssetKind::Video => self.resources.video_frame(asset, t),
+            // Validation keeps fonts out of masks.
+            AssetKind::Font => return None,
         };
         match frame {
             Some((tex, next)) => {
@@ -390,6 +405,67 @@ impl Evaluator<'_> {
         out.push(DrawItem::Quad(Quad { source, transform, uv, opacity, blend }));
     }
 
+    /// Lays out and places a text node; returns its box matrix, or `None`
+    /// (and `incomplete`) while the text engine is not ready.
+    fn text(
+        &mut self,
+        n: &CompiledNode,
+        parent: Mat3,
+        text: &CompiledText,
+        opacity: f32,
+        blend: BlendMode,
+        out: &mut Vec<DrawItem>,
+    ) -> Option<Mat3> {
+        let t = self.t;
+        self.watch(text.color.next_change(t));
+        // Pixels per canvas unit the glyphs are made for: the output's scale
+        // times the most the node is ever scaled.
+        let view_scale = self.root.x_axis.truncate().length().max(self.root.y_axis.truncate().length());
+        let k = (view_scale * text.raster_scale).max(1e-3);
+        let style = TextStyle {
+            family: text.family.clone(),
+            weight: text.weight,
+            italic: text.italic,
+            size: text.size * k,
+            line_height: text.line_height,
+            align: match text.align {
+                TextAlign::Left => walrus_text::Align::Left,
+                TextAlign::Center => walrus_text::Align::Center,
+                TextAlign::Right => walrus_text::Align::Right,
+            },
+            wrap_width: text.width.map(|w| w * k),
+        };
+        let Some(layout) = self.resources.text_layout(&text.text, &style) else {
+            self.incomplete = true;
+            return None;
+        };
+        let box_size = layout.size / k;
+        let m = parent * local_matrix(n, t, box_size);
+        if layout.is_empty() {
+            return Some(m);
+        }
+        // Layout pixels to output pixels.
+        let run = m * Mat3::from_scale(Vec2::splat(1.0 / k));
+        // Room for glyphs that reach outside the box (italics, accents).
+        let margin = style.size * 0.5;
+        let area = RectF::new(-margin, -margin, layout.size.x + 2.0 * margin, layout.size.y + 2.0 * margin);
+        let bounds = Affine2(run * Affine2::from_rect(&area).0).unit_bounds();
+        if bounds.intersection(&self.bounds).is_none() {
+            return Some(m);
+        }
+        let linear = Mat3::from_cols(run.x_axis, run.y_axis, Vec3::Z);
+        let (glyphs, transform) = if linear.abs_diff_eq(Mat3::IDENTITY, 1e-4) {
+            // Shown at the size it was made for: place the glyphs on whole
+            // output pixels (subpixel offsets pick shifted glyph images).
+            (layout.place(run.z_axis.truncate()).collect(), Affine2::IDENTITY)
+        } else {
+            (layout.place(Vec2::ZERO).collect(), Affine2(run))
+        };
+        let color = text.color.value_at(t);
+        out.push(DrawItem::Glyphs(GlyphRun { glyphs, transform, color, opacity, blend, bounds }));
+        Some(m)
+    }
+
     fn group(&mut self, i: usize, n: &CompiledNode, m: Mat3, opacity: f32, blend: BlendMode, out: &mut Vec<DrawItem>) {
         let mut children = Vec::new();
         let mut c = i + 1;
@@ -410,6 +486,7 @@ impl Evaluator<'_> {
             // to it directly instead of through a layer.
             match &mut children[0] {
                 DrawItem::Quad(q) if q.blend == BlendMode::Normal => q.opacity *= opacity,
+                DrawItem::Glyphs(g) if g.blend == BlendMode::Normal => g.opacity *= opacity,
                 DrawItem::Group { opacity: o, blend: BlendMode::Normal, .. }
                 | DrawItem::Masked { opacity: o, blend: BlendMode::Normal, .. } => *o *= opacity,
                 _ => {
@@ -772,5 +849,111 @@ mod tests {
             ),
         );
         assert_eq!(evaluate(&scene, 0.5, &identity_view(), &Ready).next_change, NextChange::Continuous);
+    }
+
+    /// Arial from the Windows fonts folder, behind the `Ready` textures.
+    #[cfg(windows)]
+    struct WithText(std::cell::RefCell<walrus_text::TextEngine>);
+
+    #[cfg(windows)]
+    impl WithText {
+        fn new() -> Self {
+            let fonts = std::path::PathBuf::from(std::env::var("WINDIR").unwrap()).join("Fonts");
+            let engine = walrus_text::TextEngine::with_font_files(&[&fonts.join("arial.ttf")]).unwrap();
+            assert!(engine.has_family("Arial"));
+            Self(std::cell::RefCell::new(engine))
+        }
+    }
+
+    #[cfg(windows)]
+    impl Resources for WithText {
+        fn image(&self, asset: u32) -> Option<Texture> {
+            Ready.image(asset)
+        }
+        fn animated_frame(&self, asset: u32, time: f64) -> Option<(Texture, NextChange)> {
+            Ready.animated_frame(asset, time)
+        }
+        fn video_frame(&self, asset: u32, time: f64) -> Option<(Texture, NextChange)> {
+            Ready.video_frame(asset, time)
+        }
+        fn text_layout(&self, text: &str, style: &TextStyle) -> Option<Arc<TextLayout>> {
+            Some(self.0.borrow_mut().layout(text, style))
+        }
+    }
+
+    fn text_scene(transform: &str, group_opacity: Option<f32>) -> CompiledScene {
+        let text = format!(
+            r##"{{ "id": 2, "transform": {transform}, "content": {{ "type": "text", "text": "Hi", "family": "Arial", "size": 20, "color": "#ff0000" }} }}"##
+        );
+        match group_opacity {
+            None => masked_scene("[2]", &text),
+            Some(o) => {
+                masked_scene("[1]", &format!(r#"{{ "id": 1, "opacity": {o}, "content": {{ "type": "group", "children": [2] }} }}, {text}"#))
+            }
+        }
+    }
+
+    fn glyph_runs(items: &[DrawItem]) -> Vec<&GlyphRun> {
+        items.iter().filter_map(|i| if let DrawItem::Glyphs(g) = i { Some(g) } else { None }).collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn text_at_its_own_size_lands_on_whole_pixels() {
+        let res = WithText::new();
+        let scene = text_scene(r#"{ "position": [10.25, 20], "anchor": [0, 0] }"#, None);
+        let e = evaluate(&scene, 0.0, &identity_view(), &res);
+        assert!(!e.incomplete);
+        assert_eq!(e.next_change, NextChange::Never);
+        let [run] = glyph_runs(&e.snapshot.items)[..] else { panic!("{:?}", e.snapshot.items) };
+        assert_eq!(run.transform, Affine2::IDENTITY, "drawn unscaled, so snapped");
+        assert_eq!(run.glyphs.len(), 2);
+        assert_eq!((run.color, run.opacity, run.blend), (Color::from_srgb8(255, 0, 0, 255), 1.0, BlendMode::Normal));
+        // Pen positions are output pixels near the box's top-left corner; the
+        // quarter pixel goes into the glyph key's subpixel bin.
+        assert!(run.glyphs.iter().all(|g| (10..40).contains(&g.x) && (20..45).contains(&g.y)), "{:?}", run.glyphs);
+        assert!(run.bounds.intersection(&RectF::new(15.0, 30.0, 1.0, 1.0)).is_some(), "{:?}", run.bounds);
+
+        // The same text on an output at twice the size is laid out at 40 px,
+        // still on whole pixels, and spaced twice as far.
+        let mut view = identity_view();
+        view.canvas_to_output = Affine2(Mat3::from_scale(Vec2::splat(2.0)));
+        let e2 = evaluate(&scene, 0.0, &view, &res);
+        let [run2] = glyph_runs(&e2.snapshot.items)[..] else { panic!() };
+        assert_eq!(run2.transform, Affine2::IDENTITY);
+        let advance = |r: &GlyphRun| (r.glyphs[1].x - r.glyphs[0].x) as f32;
+        assert!((advance(run2) / advance(run) - 2.0).abs() < 0.2, "{} vs {}", advance(run2), advance(run));
+        assert_ne!(run2.glyphs[0].key, run.glyphs[0].key, "rasterized at the larger size");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transformed_text_keeps_its_layout_and_carries_the_transform() {
+        let res = WithText::new();
+        let straight = evaluate(&text_scene(r#"{ "position": [100, 100] }"#, None), 0.0, &identity_view(), &res);
+        let rotated = evaluate(&text_scene(r#"{ "position": [100, 100], "rotation": 30 }"#, None), 0.0, &identity_view(), &res);
+        let ([a], [b]) = (&glyph_runs(&straight.snapshot.items)[..], &glyph_runs(&rotated.snapshot.items)[..]) else { panic!() };
+        assert_ne!(b.transform, Affine2::IDENTITY);
+        // Unsnapped runs are placed at the layout origin, in layout pixels.
+        assert!(b.glyphs.iter().all(|g| (0..40).contains(&g.x)), "{:?}", b.glyphs);
+        assert_eq!(a.glyphs.len(), b.glyphs.len());
+        // Bounds follow the rotation: taller than the straight run.
+        assert!(b.bounds.height > a.bounds.height);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn group_opacity_folds_into_a_lone_text_run() {
+        let res = WithText::new();
+        let e = evaluate(&text_scene(r#"{ "position": [100, 100] }"#, Some(0.5)), 0.0, &identity_view(), &res);
+        let [DrawItem::Glyphs(run)] = &e.snapshot.items[..] else { panic!("{:?}", e.snapshot.items) };
+        assert_eq!(run.opacity, 0.5);
+    }
+
+    #[test]
+    fn text_waits_for_the_text_engine() {
+        let e = evaluate(&text_scene(r#"{ "position": [100, 100] }"#, None), 0.0, &identity_view(), &Ready);
+        assert!(e.incomplete);
+        assert!(glyph_runs(&e.snapshot.items).is_empty());
     }
 }

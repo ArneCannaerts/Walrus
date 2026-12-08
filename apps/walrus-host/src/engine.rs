@@ -13,9 +13,11 @@
 use crate::config::{Config, Content, DEFAULT_FILE, Wallpaper};
 use crate::images::{ImageKind, ImageLoader, ImageRef, ImageSet, ImageState, Need};
 use crate::scenes::{self, LoadedScene};
+use crate::text::{TextNeeds, TextSystem};
 use crate::videos::{VideoFrame, VideoSet};
 use anyhow::Context;
 use crossbeam_channel::Receiver;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,12 +29,13 @@ use walrus_platform::{
     Occlusion, OutputWindow, Platform, PlatformCommand, PlatformEvent, PlatformOptions, PowerEvent, SessionEvent, TrayAction, shell,
 };
 use walrus_render::{
-    BlendMode, Compositor, DrawItem, FrameSnapshot, Gpu, OutputSurface, PresentOutcome, Quad, QuadSource, SURFACE_VIEW_FORMAT,
+    BlendMode, Compositor, DrawItem, FrameSnapshot, Gpu, OutputSurface, PresentOutcome, Quad, QuadSource, SURFACE_VIEW_FORMAT, TextEngine,
     TextureStore, Wrap, present_frames,
 };
 use walrus_scene::CompiledScene;
 use walrus_scene::compiled::AssetKind;
 use walrus_scene::eval::{CacheScope, Resources, Texture, View, evaluate};
+use walrus_text::{TextLayout, TextStyle};
 
 /// Highest frame rate for continuously animating content (the Balanced
 /// performance profile). Lower on monitors with a lower refresh rate.
@@ -120,6 +123,8 @@ pub struct Engine {
     renderer: Option<Renderer>,
     loader: ImageLoader,
     images: ImageSet,
+    /// Fonts and text layout, while a shown scene has text.
+    text: TextSystem,
     paths: Paths,
     options: Options,
     config: Config,
@@ -164,6 +169,7 @@ impl Engine {
             renderer: Some(renderer),
             loader,
             images: ImageSet::default(),
+            text: TextSystem::default(),
             paths,
             options,
             config,
@@ -199,6 +205,9 @@ impl Engine {
                     // Cheap: only outputs that can draw now actually render.
                     self.invalidate_all();
                 }
+            }
+            if self.text.poll() {
+                self.invalidate_all();
             }
             if self.quit {
                 break;
@@ -481,7 +490,7 @@ impl Engine {
                 let view = scene_view(scene, size, &o.wallpaper);
                 let m = view.canvas_to_output.0;
                 let scale = (m.x_axis.x * m.y_axis.y - m.x_axis.y * m.y_axis.x).abs().sqrt();
-                for a in scene.assets.iter().filter(|a| a.kind != AssetKind::Video) {
+                for a in scene.assets.iter().filter(|a| !matches!(a.kind, AssetKind::Video | AssetKind::Font)) {
                     let need = a.max_extent.map(|e| SizeU::new((e.x * scale).ceil() as u32, (e.y * scale).ceil() as u32));
                     add(asset_ref(a), Need(need));
                 }
@@ -493,6 +502,10 @@ impl Engine {
                 add((path.to_owned(), ImageKind::Still), need);
             }
         }
+        let shown_scenes = || self.outputs.iter().filter_map(|o| scene_of(&self.scenes, &o.wallpaper));
+        let mut text_needs = TextNeeds::default();
+        shown_scenes().for_each(|s| text_needs.add(s));
+        self.text.plan(shown_scenes().any(CompiledScene::uses_text), text_needs, self.waiter.waker());
         let wanted_videos: HashSet<PathBuf> =
             self.outputs.iter().flat_map(|o| videos_of(&self.scenes, &o.wallpaper)).map(Path::to_owned).collect();
         if let Some(r) = &mut self.renderer {
@@ -540,10 +553,13 @@ impl Engine {
             // so nothing appears piece by piece or flashes the background.
             let flat = match (&o.wallpaper.content, scene) {
                 (Content::Scene(_), Some(rt)) => {
-                    let loading = rt.loaded.scene.assets.iter().any(|a| match a.kind {
-                        AssetKind::Video => self.videos.frame(Path::new(&a.path)).is_none() && !self.videos.failed(Path::new(&a.path)),
-                        _ => self.images.is_loading(&asset_ref(a)),
-                    });
+                    let scene = &rt.loaded.scene;
+                    let loading = (self.text.is_loading() && scene.uses_text())
+                        || scene.assets.iter().any(|a| match a.kind {
+                            AssetKind::Video => self.videos.frame(Path::new(&a.path)).is_none() && !self.videos.failed(Path::new(&a.path)),
+                            AssetKind::Font => false, // loaded with the text engine
+                            _ => self.images.is_loading(&asset_ref(a)),
+                        });
                     if loading {
                         continue;
                     }
@@ -584,8 +600,12 @@ impl Engine {
                     view.size = output_size;
                     view.cache = Some(CacheScope { scope: o.cache_scope, epoch: self.cache_epoch });
                     let t = now.saturating_duration_since(rt.start).as_secs_f64();
-                    let resources = HostResources { scene: &rt.loaded.scene, images: &self.images, videos: &self.videos, now };
+                    let text = self.text.engine();
+                    let resources = HostResources { scene: &rt.loaded.scene, images: &self.images, videos: &self.videos, text, now };
                     let ev = evaluate(&rt.loaded.scene, t, &view, &resources);
+                    if let Some(engine) = text {
+                        r.textures.prepare_glyphs(&r.gpu.device, &r.gpu.queue, &mut engine.borrow_mut(), &ev.snapshot.items);
+                    }
                     o.next_due = match ev.next_change {
                         NextChange::Never => None,
                         NextChange::At(t) => Some(rt.start + Duration::from_secs_f64(t.max(0.0))),
@@ -613,6 +633,9 @@ impl Engine {
         if retry {
             // A recreated surface needs another pass right away.
             self.waiter.waker().wake();
+        }
+        if let Some(engine) = self.text.engine() {
+            engine.borrow_mut().next_frame();
         }
         if frames.is_empty() {
             return;
@@ -738,6 +761,8 @@ struct HostResources<'a> {
     scene: &'a CompiledScene,
     images: &'a ImageSet,
     videos: &'a VideoSet,
+    /// `None` while fonts are loading (or no shown scene has text).
+    text: Option<&'a RefCell<TextEngine>>,
     now: Instant,
 }
 
@@ -763,6 +788,10 @@ impl Resources for HostResources<'_> {
             .next_frame_at(path)
             .map_or(NextChange::Never, |at| NextChange::At(time + at.saturating_duration_since(self.now).as_secs_f64()));
         Some((Texture { key: frame.key, source_size: frame.size.as_vec2() }, next))
+    }
+
+    fn text_layout(&self, text: &str, style: &TextStyle) -> Option<Arc<TextLayout>> {
+        Some(self.text?.borrow_mut().layout(text, style))
     }
 }
 

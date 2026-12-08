@@ -11,6 +11,7 @@ publish.workspace = true
 walrus-core.workspace = true
 walrus-scene.workspace = true
 walrus-render.workspace = true
+walrus-text.workspace = true
 walrus-media.workspace = true
 walrus-platform.workspace = true
 wgpu.workspace = true

@@ -16,7 +16,7 @@
 //! that layer masks read go back to the pool as soon as they have been used.
 
 use crate::textures::{SampleFlags, TextureStore};
-use crate::{BlendMode, CacheKey, DrawItem, FrameSnapshot, LAYER_FORMAT, Quad, QuadSource, Wrap};
+use crate::{BlendMode, CacheKey, DrawItem, FrameSnapshot, GlyphRun, LAYER_FORMAT, Quad, QuadSource, Wrap};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -46,14 +46,20 @@ const FLAG_OPAQUE: u32 = 2;
 /// Keep bilinear filtering inside the quad's uv rectangle, so a crop does
 /// not bleed in the neighbouring source pixels at its edges.
 const FLAG_CLAMP_UV: u32 = 4;
+/// The texture holds glyph coverage in its first channel.
+const FLAG_GLYPH: u32 = 8;
 
 /// Which bind group a draw uses.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Binding {
     White,
     Image(crate::TextureKey, Wrap),
     Layer(usize),
     Cache(CacheSlot),
+    /// A glyph atlas page: colour glyphs or coverage.
+    Glyphs {
+        color: bool,
+    },
 }
 
 /// Where cached layers live: one slot per (scope, id); the epoch says which
@@ -202,7 +208,8 @@ impl Extent {
         items.iter().fold(Extent::Nothing, |e, item| {
             e.union(match item {
                 DrawItem::Quad(q) if q.opacity > 0.0 => Extent::Within(q.transform.unit_bounds()),
-                DrawItem::Quad(_) => Extent::Nothing,
+                DrawItem::Glyphs(g) if g.opacity > 0.0 => Extent::Within(g.bounds),
+                DrawItem::Quad(_) | DrawItem::Glyphs(_) => Extent::Nothing,
                 DrawItem::Group { items, .. } => Extent::of_items(items),
                 DrawItem::Masked { items, masks, .. } => Extent::of_items(items).intersection(Extent::of_coverage(masks)),
                 DrawItem::Cached { .. } => Extent::Anywhere,
@@ -560,7 +567,21 @@ impl Compositor {
             if let Some(r) = p.scissor {
                 rp.set_scissor_rect(r.x, r.y, r.width, r.height);
             }
-            for d in &p.draws {
+            // Consecutive draws with the same texture and pipeline (glyphs,
+            // mostly) go out as one instanced draw.
+            let mut at = 0;
+            while at < p.draws.len() {
+                let d = p.draws[at];
+                let mut end = at + 1;
+                while p
+                    .draws
+                    .get(end)
+                    .is_some_and(|n| n.binding == d.binding && n.pipe == d.pipe && n.instance == d.instance + (end - at) as u32)
+                {
+                    end += 1;
+                }
+                let count = (end - at) as u32;
+                at = end;
                 let bg = match d.binding {
                     Binding::White => &textures.white.clamp,
                     Binding::Image(key, wrap) => match textures.get(key) {
@@ -570,10 +591,14 @@ impl Compositor {
                     },
                     Binding::Layer(i) => &self.layers[i].bind_group,
                     Binding::Cache(slot) => &self.caches[&slot].layer.bind_group,
+                    Binding::Glyphs { color } => match textures.glyphs.page(color) {
+                        Some(page) => &page.bind_group,
+                        None => continue,
+                    },
                 };
                 rp.set_pipeline(&self.pipelines[&(d.pipe, fmt)]);
                 rp.set_bind_group(0, bg, &[]);
-                rp.draw(0..4, base + d.instance..base + d.instance + 1);
+                rp.draw(0..4, base + d.instance..base + d.instance + count);
             }
         }
         encoder.finish()
@@ -601,6 +626,7 @@ impl Compositor {
                         draws.push(d);
                     }
                 }
+                DrawItem::Glyphs(run) => push_glyphs(textures, &space, run, &mut b.instances, &mut draws),
                 DrawItem::Group { items: children, opacity, blend } => {
                     let Some(region) = Extent::of_items(children).region(space.visible).filter(|_| *opacity > 0.0) else {
                         continue;
@@ -840,6 +866,35 @@ fn make_instance(
         offset: [m.z_axis.x * sx - 1.0, m.z_axis.y * sy + 1.0, opacity.clamp(0.0, 1.0), bits as f32],
         uv: [uv.x, uv.y, uv.width, uv.height],
         color,
+    }
+}
+
+/// One instance per glyph the atlas holds.
+fn push_glyphs(textures: &TextureStore, space: &Space, run: &GlyphRun, instances: &mut Vec<Instance>, draws: &mut Vec<Draw>) {
+    if run.opacity <= 0.0 {
+        return;
+    }
+    let tint = run.color.premultiplied();
+    let alpha = run.color.a;
+    for g in &run.glyphs {
+        let Some(e) = textures.glyphs.get(&g.key) else { continue };
+        let Some(page) = textures.glyphs.page(e.color) else { continue };
+        let rect = RectF::new((g.x + e.left) as f32, (g.y - e.top) as f32, e.size.width as f32, e.size.height as f32);
+        let transform = Affine2(run.transform.0 * Affine2::from_rect(&rect).0);
+        let p = page.size as f32;
+        let uv = RectF::new(e.x as f32 / p, e.y as f32 / p, e.size.width as f32 / p, e.size.height as f32 / p);
+        let mut inst = if e.color {
+            // Colour glyphs keep their colours; the text colour's alpha fades them.
+            let flags = SampleFlags { decode_srgb: true, force_opaque: false };
+            make_instance(space, &transform, uv, [alpha; 4], run.opacity, flags, false)
+        } else {
+            make_instance(space, &transform, uv, tint, run.opacity, SampleFlags::default(), false)
+        };
+        if !e.color {
+            inst.offset[3] = (inst.offset[3] as u32 | FLAG_GLYPH) as f32;
+        }
+        instances.push(inst);
+        draws.push(Draw { binding: Binding::Glyphs { color: e.color }, pipe: Pipe::Quad(run.blend), instance: instances.len() as u32 - 1 });
     }
 }
 

@@ -1,6 +1,7 @@
 //! GPU textures addressed by [`TextureKey`].
 
 use crate::TextureKey;
+use crate::glyphs::GlyphAtlas;
 use std::collections::HashMap;
 use walrus_core::SizeU;
 
@@ -32,6 +33,7 @@ pub struct TextureStore {
     repeat_sampler: wgpu::Sampler,
     images: HashMap<TextureKey, GpuImage>,
     pub(crate) white: GpuImage,
+    pub(crate) glyphs: GlyphAtlas,
 }
 
 impl TextureStore {
@@ -86,6 +88,7 @@ impl TextureStore {
             clamp_sampler,
             repeat_sampler,
             images: HashMap::new(),
+            glyphs: GlyphAtlas::new(),
         };
         store.white.size = SizeU::new(1, 1);
         store
@@ -99,6 +102,18 @@ impl TextureStore {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None },
             wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         );
+    }
+
+    /// A bind group sampling `view` with clamping and filtering.
+    pub(crate) fn clamp_bind_group(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.clamp_sampler) },
+            ],
+        })
     }
 
     fn make_image(
@@ -176,7 +191,13 @@ impl TextureStore {
 
     /// Approximate GPU memory held by all textures, in bytes.
     pub fn memory_bytes(&self) -> u64 {
-        self.images.values().map(|i| i.size.width as u64 * i.size.height as u64 * 4).sum()
+        self.images.values().map(|i| i.size.width as u64 * i.size.height as u64 * 4).sum::<u64>() + self.glyphs.memory_bytes()
+    }
+
+    /// GPU memory held by the glyph atlas, in bytes (part of
+    /// [`memory_bytes`](Self::memory_bytes)).
+    pub fn glyph_memory_bytes(&self) -> u64 {
+        self.glyphs.memory_bytes()
     }
 
     pub fn keys(&self) -> impl Iterator<Item = TextureKey> + '_ {

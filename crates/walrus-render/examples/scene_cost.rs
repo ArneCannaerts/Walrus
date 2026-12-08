@@ -8,24 +8,33 @@
 //! Frames are evaluated at 60 fps scene time and drawn in batches of 60 per
 //! submission, so the GPU time per frame is the batch's wall time divided by
 //! 60 (submission latency is spread over the batch). CPU time covers
-//! evaluation and command encoding. Assets must be still images. With a PNG
-//! path, the frame at 1 s is also saved there, to check what the GPU drew.
+//! evaluation, glyph preparation and command encoding. Assets must be still
+//! images or fonts; scenes with text use the system's fonts plus their own.
+//! With a PNG path, the frame at 1 s is also saved there, to check what the
+//! GPU drew.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use walrus_core::{FitMode, FocalPoint, NextChange, SizeU};
 use walrus_render::offscreen::{OFFSCREEN_FORMAT, render_to_rgba};
-use walrus_render::{Compositor, Gpu, TextureKey, TextureStore};
+use walrus_render::{Compositor, Gpu, TextEngine, TextureKey, TextureStore};
+use walrus_scene::compiled::AssetKind;
 use walrus_scene::eval::{Resources, Texture, View, evaluate};
 use walrus_scene::{CompiledScene, SceneDocument};
+use walrus_text::{TextLayout, TextStyle};
 
 const BATCH: usize = 60;
 
-struct Loaded(Vec<Option<glam::Vec2>>);
+struct Loaded {
+    sizes: Vec<Option<glam::Vec2>>,
+    text: Option<RefCell<TextEngine>>,
+}
 
 impl Resources for Loaded {
     fn image(&self, asset: u32) -> Option<Texture> {
-        let size = (*self.0.get(asset as usize)?)?;
+        let size = (*self.sizes.get(asset as usize)?)?;
         Some(Texture { key: TextureKey(asset as u64), source_size: size })
     }
     fn animated_frame(&self, asset: u32, _time: f64) -> Option<(Texture, NextChange)> {
@@ -33,6 +42,9 @@ impl Resources for Loaded {
     }
     fn video_frame(&self, asset: u32, time: f64) -> Option<(Texture, NextChange)> {
         self.animated_frame(asset, time)
+    }
+    fn text_layout(&self, text: &str, style: &TextStyle) -> Option<Arc<TextLayout>> {
+        Some(self.text.as_ref()?.borrow_mut().layout(text, style))
     }
 }
 
@@ -56,14 +68,39 @@ fn main() {
     let mut textures = TextureStore::new(&gpu.device);
     textures.init(&gpu.queue);
     let mut compositor = Compositor::new(&gpu.device, &textures);
+    let mut text = scene.uses_text().then(TextEngine::with_system_fonts);
     let mut sizes = Vec::new();
     for (i, a) in scene.assets.iter().enumerate() {
+        if a.kind == AssetKind::Font {
+            let families = text.as_mut().expect("text engine").load_font_file(Path::new(&a.path)).expect("font");
+            println!("{}: {}", a.path, families.join(", "));
+            sizes.push(None);
+            continue;
+        }
         let img = image::open(&a.path).unwrap_or_else(|e| panic!("{}: {e}", a.path)).into_rgba8();
         let s = SizeU::new(img.width(), img.height());
         textures.upload_rgba8(&gpu.device, &gpu.queue, TextureKey(i as u64), s, img.as_raw());
         sizes.push(Some(s.as_vec2()));
     }
-    let resources = Loaded(sizes);
+    if let Some(engine) = &mut text {
+        // What the host's font thread does before the first frame.
+        let start = Instant::now();
+        for n in &scene.nodes {
+            if let walrus_scene::compiled::Kind::Text(t) = &n.kind {
+                engine.prepare_style(&t.family, t.weight, t.italic);
+            }
+        }
+        println!("font styles ranked in {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
+    }
+    let resources = Loaded { sizes, text: text.map(RefCell::new) };
+    // Prepares the glyphs a frame needs (the host does this before encoding).
+    let prepare = |textures: &mut TextureStore, items: &[walrus_render::DrawItem]| {
+        if let Some(engine) = &resources.text {
+            let mut engine = engine.borrow_mut();
+            textures.prepare_glyphs(&gpu.device, &gpu.queue, &mut engine, items);
+            engine.next_frame();
+        }
+    };
     let view = View::fit(scene.canvas, size, FitMode::Cover, FocalPoint::CENTER);
 
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -79,6 +116,11 @@ fn main() {
     });
     let target = target.create_view(&Default::default());
 
+    // The first frame shapes every text and rasterizes every glyph.
+    let start = Instant::now();
+    let first = evaluate(&scene, 0.0, &view, &resources).snapshot;
+    prepare(&mut textures, &first.items);
+    println!("first frame: evaluated and glyphs prepared in {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
     let mut run = |frames: usize| {
         let (mut cpu, mut gpu_time) = (Duration::ZERO, Duration::ZERO);
         for batch in 0..frames / BATCH {
@@ -88,6 +130,7 @@ fn main() {
                 .map(|i| {
                     let t = (batch * BATCH + i) as f64 / 60.0;
                     let snap = evaluate(&scene, t, &view, &resources).snapshot;
+                    prepare(&mut textures, &snap.items);
                     compositor.encode(&gpu.device, &gpu.queue, &textures, &snap, &target, OFFSCREEN_FORMAT)
                 })
                 .collect();
@@ -102,16 +145,19 @@ fn main() {
     run(BATCH * 2); // warm up: pipelines, layers
     let (cpu, gpu_time) = run(frames);
     println!(
-        "{}: {}x{}, {frames} frames: CPU {:.3} ms/frame, GPU {:.3} ms/frame, layer memory {:.1} MB",
+        "{}: {}x{}, {frames} frames: CPU {:.3} ms/frame, GPU {:.3} ms/frame, layer memory {:.1} MB, textures {:.1} MB (glyphs {:.1} MB)",
         path.display(),
         size.width,
         size.height,
         cpu.as_secs_f64() * 1e3,
         gpu_time.as_secs_f64() * 1e3,
-        compositor.layer_memory_bytes() as f64 / 1e6
+        compositor.layer_memory_bytes() as f64 / 1e6,
+        textures.memory_bytes() as f64 / 1e6,
+        textures.glyph_memory_bytes() as f64 / 1e6
     );
     if let Some(out) = args.get(4) {
         let snap = evaluate(&scene, 1.0, &view, &resources).snapshot;
+        prepare(&mut textures, &snap.items);
         let pixels = render_to_rgba(&gpu, &mut compositor, &textures, &snap);
         image::save_buffer(out, &pixels, size.width, size.height, image::ColorType::Rgba8).expect("save frame");
     }

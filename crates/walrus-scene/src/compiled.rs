@@ -11,7 +11,7 @@
 //! mismatch simply means "compile again".
 
 use crate::SceneError;
-use crate::document::{Content, GradientKind, Mask, MaskSource, Node, NodeId, SceneDocument, Transform};
+use crate::document::{Content, GradientKind, Mask, MaskSource, Node, NodeId, SceneDocument, TextAlign, Transform};
 use crate::snapshot::{BlendMode, MaskChannel, MaskMode, MaskShape};
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,7 @@ use std::path::Path;
 use walrus_core::{Animatable, Color, RectF};
 
 /// Bump whenever the compiled types change shape.
-pub const CACHE_VERSION: u32 = 3;
+pub const CACHE_VERSION: u32 = 4;
 const MAGIC: [u8; 4] = *b"WLSC";
 const HEADER_LEN: usize = 16;
 
@@ -51,14 +51,17 @@ pub enum AssetKind {
     Image,
     AnimatedImage,
     Video,
+    /// A font file, loaded into the text engine.
+    Font,
 }
 
 impl AssetKind {
     fn rank(self) -> u8 {
         match self {
-            AssetKind::Image => 0,
-            AssetKind::AnimatedImage => 1,
-            AssetKind::Video => 2,
+            AssetKind::Font => 0,
+            AssetKind::Image => 1,
+            AssetKind::AnimatedImage => 2,
+            AssetKind::Video => 3,
         }
     }
 }
@@ -147,6 +150,29 @@ pub enum Kind {
     Image { asset: u32, size: Option<Vec2>, crop: Option<RectF> },
     AnimatedImage { asset: u32, size: Option<Vec2>, crop: Option<RectF>, speed: f32 },
     Video { asset: u32, size: Option<Vec2>, crop: Option<RectF> },
+    Text(Box<CompiledText>),
+}
+
+/// A text node's content.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompiledText {
+    pub text: String,
+    pub family: String,
+    /// Font asset the family comes from, if the scene ships one.
+    pub font: Option<u32>,
+    pub weight: u16,
+    pub italic: bool,
+    /// Canvas units.
+    pub size: f32,
+    pub color: Animatable<Color>,
+    pub align: TextAlign,
+    /// Wrap width, canvas units.
+    pub width: Option<f32>,
+    pub line_height: f32,
+    /// The largest scale the node is shown at relative to the canvas
+    /// (through every enclosing group, over all animation); glyphs are made
+    /// for that size so scaling up never blurs them.
+    pub raster_scale: f32,
 }
 
 impl CompiledScene {
@@ -194,6 +220,12 @@ impl CompiledScene {
     /// Whether anything in the scene can change over time.
     pub fn is_animated(&self) -> bool {
         self.top_level().any(|i| self.nodes[i].animated)
+    }
+
+    /// Whether drawing the scene needs the text engine: it has text, or
+    /// fonts of its own.
+    pub fn uses_text(&self) -> bool {
+        self.assets.iter().any(|a| a.kind == AssetKind::Font) || self.nodes.iter().any(|n| matches!(n.kind, Kind::Text(_)))
     }
 
     /// Serializes for the cache file. `stamp` identifies the source (for
@@ -300,6 +332,21 @@ impl Compiler<'_> {
             Content::Video { asset, size, crop } => {
                 Kind::Video { asset: self.asset(*asset, AssetKind::Video, *size, scale_bound), size: *size, crop: *crop }
             }
+            Content::Text { text, family, font, weight, italic, size, color, align, width, line_height } => {
+                Kind::Text(Box::new(CompiledText {
+                    text: text.clone(),
+                    family: family.clone(),
+                    font: font.map(|f| self.asset(f, AssetKind::Font, None, 1.0)),
+                    weight: *weight,
+                    italic: *italic,
+                    size: *size,
+                    color: color.clone(),
+                    align: *align,
+                    width: *width,
+                    line_height: *line_height,
+                    raster_scale: scale_bound.max(1e-3),
+                }))
+            }
         };
         let index = self.nodes.len();
         if let Some(b) = base {
@@ -315,6 +362,7 @@ impl Compiler<'_> {
             && n.opacity.is_constant())
             || match &kind {
                 Kind::Solid { color, .. } => !color.is_constant(),
+                Kind::Text(text) => !text.color.is_constant(),
                 Kind::AnimatedImage { .. } | Kind::Video { .. } => true,
                 Kind::Group | Kind::Image { .. } => false,
             }
@@ -616,5 +664,43 @@ mod tests {
         // Pre-order: 1, 4, 2, 3.
         assert!(c.nodes[0].animated && c.nodes[1].animated && c.nodes[2].animated && !c.nodes[3].animated);
         assert!(c.is_animated());
+    }
+
+    #[test]
+    fn text_is_made_for_the_largest_scale_it_is_shown_at() {
+        let doc = crate::document::tests::with_font(
+            "[1]",
+            r#"{ "id": 1, "transform": { "scale": [2, 0.5] }, "content": { "type": "group", "children": [2] } },
+               { "id": 2, "transform": { "scale": { "keyframes": [{ "time": 0, "value": [1, 1] }, { "time": 1, "value": [3, 3] }] } },
+                 "content": { "type": "text", "text": "Hi", "size": 10, "font": 3, "family": "Title" } }"#,
+        )
+        .unwrap();
+        let c = CompiledScene::compile(&doc, Path::new(".")).unwrap();
+        let Kind::Text(text) = &c.nodes[1].kind else { panic!("{:?}", c.nodes[1].kind) };
+        assert_eq!(text.raster_scale, 6.0);
+        assert_eq!(text.font, Some(0));
+        assert_eq!(c.assets[0].kind, AssetKind::Font);
+        assert!(c.uses_text());
+        // Text is not drawn from pictures: the font has no size to decode at.
+        assert_eq!(c.assets[0].max_extent, None);
+        assert!(c.nodes[1].animated);
+    }
+
+    #[test]
+    fn text_colour_animation_animates_the_node() {
+        let doc = crate::document::tests::from_nodes(
+            "[1, 2]",
+            r##"{ "id": 1, "content": { "type": "text", "text": "a", "size": 10,
+                   "color": { "keyframes": [{ "time": 0, "value": "#000000" }, { "time": 1, "value": "#ffffff" }] } } },
+               { "id": 2, "content": { "type": "text", "text": "b", "size": 10 } }"##,
+        )
+        .unwrap();
+        let c = CompiledScene::compile(&doc, Path::new(".")).unwrap();
+        assert!(c.nodes[0].animated && !c.nodes[1].animated);
+        assert!(c.uses_text() && !sample_compiled().uses_text());
+    }
+
+    fn sample_compiled() -> CompiledScene {
+        CompiledScene::compile(&sample(), Path::new(".")).unwrap()
     }
 }

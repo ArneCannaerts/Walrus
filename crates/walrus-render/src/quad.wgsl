@@ -54,6 +54,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         uv = clamp(uv, lo, max(lo, hi));
     }
     var s = textureSample(tex, samp, uv);
+    if ((in.flags & 8u) != 0u) {
+        // A glyph's coverage (one channel) tints the colour.
+        s = vec4<f32>(s.r);
+    }
     if ((in.flags & 2u) != 0u) {
         s.a = 1.0;
     }

@@ -1,0 +1,28 @@
+{
+  "format_version": 1,
+  "name": "Text: weights, alignment and wrapping, a serif, colour emoji, rotation, scale, a masked fade, translucent and screen-blended text",
+  "canvas": { "width": 256, "height": 160, "background": "#1a1a1a" },
+  "assets": [],
+  "root": [1, 2, 3, 4, 5, 6, 7, 8, 9],
+  "nodes": [
+    { "id": 1, "transform": { "position": [6, 4], "anchor": [0, 0] },
+      "content": { "type": "text", "text": "Walrus 12:34", "family": "Arial", "weight": 700, "size": 26 } },
+    { "id": 2, "transform": { "position": [6, 40], "anchor": [0, 0] },
+      "content": { "type": "text", "text": "Small regular text at 11 px, wrapped to a box", "family": "Arial", "size": 11, "width": 110, "color": "#c8e0ff" } },
+    { "id": 3, "transform": { "position": [180, 40], "anchor": [0.5, 0] },
+      "content": { "type": "text", "text": "Centred\nserif lines", "family": "Times New Roman", "size": 16, "align": "center", "color": "#ffd080" } },
+    { "id": 4, "transform": { "position": [6, 84], "anchor": [0, 0] },
+      "content": { "type": "text", "text": "Emoji: 🐘🎉", "family": "Arial", "size": 18 } },
+    { "id": 5, "transform": { "position": [200, 110], "rotation": -20 },
+      "content": { "type": "text", "text": "Rotated", "family": "Arial", "weight": 700, "size": 18, "color": "#80ff80" } },
+    { "id": 6, "transform": { "position": [212, 2], "anchor": [0, 0], "scale": [2, 2] },
+      "content": { "type": "text", "text": "x2", "family": "Arial", "size": 12, "color": "#ff8080" } },
+    { "id": 7, "transform": { "position": [6, 116], "anchor": [0, 0] },
+      "content": { "type": "text", "text": "Fading out →", "family": "Arial", "weight": 700, "size": 20 },
+      "masks": [{ "source": { "gradient": { "kind": "linear", "from": [40, 0], "to": [140, 0] } } }] },
+    { "id": 8, "opacity": 0.5, "transform": { "position": [130, 130], "anchor": [0, 0] },
+      "content": { "type": "text", "text": "50%", "family": "Arial", "weight": 700, "size": 20 } },
+    { "id": 9, "blend": "screen", "transform": { "position": [190, 130], "anchor": [0, 0] },
+      "content": { "type": "text", "text": "screen", "family": "Arial", "weight": 700, "size": 20, "color": "#3060ff" } }
+  ]
+}

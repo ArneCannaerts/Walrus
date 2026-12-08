@@ -1,0 +1,17 @@
+[package]
+name = "walrus-text"
+description = "Text shaping, layout and glyph rasterization for Walrus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+fontdb = { version = "0.23", default-features = false, features = ["std", "fs", "memmap"] }
+glam.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

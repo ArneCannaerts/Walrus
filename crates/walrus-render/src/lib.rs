@@ -8,6 +8,7 @@
 //! blending happens in linear space.
 
 mod compositor;
+mod glyphs;
 mod gpu;
 #[cfg(windows)]
 pub mod interop;
@@ -20,7 +21,8 @@ pub use compositor::Compositor;
 pub use gpu::{AdapterId, AdapterOutputs, Gpu, GpuError, display_adapter, pick_display_adapter};
 pub use surface::{AcquiredFrame, OutputSurface, PresentOutcome, present_frames};
 pub use textures::{GpuImage, SampleFlags, TextureStore};
-pub use walrus_scene::snapshot::{BlendMode, CacheKey, DrawItem, FrameSnapshot, Quad, QuadSource, TextureKey, Wrap};
+pub use walrus_scene::snapshot::{BlendMode, CacheKey, DrawItem, FrameSnapshot, GlyphRun, Quad, QuadSource, TextureKey, Wrap};
+pub use walrus_text::TextEngine;
 
 /// Format used for every output surface's render view.
 pub const SURFACE_VIEW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;

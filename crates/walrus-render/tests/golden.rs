@@ -10,12 +10,14 @@
 #![cfg(windows)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use walrus_core::{Affine2, FitMode, FocalPoint, NextChange, SizeU};
 use walrus_render::offscreen::render_to_rgba;
-use walrus_render::{Compositor, Gpu, TextureKey, TextureStore};
+use walrus_render::{Compositor, Gpu, TextEngine, TextureKey, TextureStore};
 use walrus_scene::eval::{CacheScope, Resources, Texture, View, evaluate};
 use walrus_scene::{CompiledScene, SceneDocument};
+use walrus_text::{TextLayout, TextStyle};
 
 /// Allowed difference per 8-bit channel before a pixel counts as different.
 const CHANNEL_TOLERANCE: u8 = 2;
@@ -26,6 +28,18 @@ struct Renderer {
     gpu: Gpu,
     compositor: Compositor,
     textures: TextureStore,
+}
+
+/// The fonts text scenes may use: a fixed set of Windows fonts, so results
+/// do not depend on what else is installed.
+fn text_engine() -> &'static Mutex<TextEngine> {
+    static E: OnceLock<Mutex<TextEngine>> = OnceLock::new();
+    E.get_or_init(|| {
+        let dir = PathBuf::from(std::env::var("WINDIR").expect("WINDIR")).join("Fonts");
+        let files = ["arial.ttf", "arialbd.ttf", "times.ttf", "seguiemj.ttf"].map(|f| dir.join(f));
+        let files: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        Mutex::new(TextEngine::with_font_files(&files).expect("Windows fonts"))
+    })
 }
 
 /// One software device for all tests (creating WARP devices is slow).
@@ -87,6 +101,9 @@ impl Resources for Fixtures<'_> {
     fn video_frame(&self, asset: u32, time: f64) -> Option<(Texture, NextChange)> {
         self.animated_frame(asset, time)
     }
+    fn text_layout(&self, text: &str, style: &TextStyle) -> Option<Arc<TextLayout>> {
+        Some(text_engine().lock().unwrap_or_else(|e| e.into_inner()).layout(text, style))
+    }
 }
 
 fn golden_dir() -> PathBuf {
@@ -104,6 +121,8 @@ fn render(scene: &CompiledScene, t: f64, view: &View) -> Vec<u8> {
     let mut r = renderer().lock().unwrap_or_else(|e| e.into_inner());
     let snap = evaluate(scene, t, view, &Fixtures(scene)).snapshot;
     let Renderer { gpu, compositor, textures } = &mut *r;
+    let mut engine = text_engine().lock().unwrap_or_else(|e| e.into_inner());
+    textures.prepare_glyphs(&gpu.device, &gpu.queue, &mut engine, &snap.items);
     render_to_rgba(gpu, compositor, textures, &snap)
 }
 
@@ -228,4 +247,9 @@ fn mask_modes() {
 #[test]
 fn image_and_layer_masks_and_clipping() {
     golden("mask_sources", 0.0);
+}
+
+#[test]
+fn text() {
+    golden("text", 0.0);
 }

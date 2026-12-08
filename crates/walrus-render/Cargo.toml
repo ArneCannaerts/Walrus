@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 walrus-core.workspace = true
 walrus-scene.workspace = true
+walrus-text.workspace = true
 wgpu.workspace = true
 raw-window-handle.workspace = true
 bytemuck.workspace = true
@@ -26,6 +27,7 @@ features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxg
 workspace = true
 
 [dev-dependencies]
+walrus-text.workspace = true
 walrus-platform.workspace = true
 crossbeam-channel.workspace = true
 tracing-subscriber.workspace = true

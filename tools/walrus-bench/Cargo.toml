@@ -1,0 +1,25 @@
+[package]
+name = "walrus-bench"
+description = "Benchmark harness: runs a Walrus process and measures CPU, GPU, memory and wakeups."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = [
+    "Wdk_System_SystemInformation",
+    "Win32_Foundation",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+]
+
+[lints]
+workspace = true

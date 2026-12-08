@@ -16,6 +16,8 @@ mod engine;
 mod images;
 #[cfg(windows)]
 mod scenes;
+#[cfg(windows)]
+mod videos;
 
 #[cfg(not(windows))]
 fn main() {

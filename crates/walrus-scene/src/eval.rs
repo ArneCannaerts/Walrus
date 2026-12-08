@@ -32,6 +32,10 @@ pub trait Resources {
     /// The frame of an animated image shown at `time` (seconds on the
     /// animation's own clock), and when the next frame is due on that clock.
     fn animated_frame(&self, asset: u32, time: f64) -> Option<(Texture, NextChange)>;
+    /// The current frame of a video and when the next one is due (on the
+    /// scene clock passed as `time`). Videos play on their own clock, shared
+    /// by every output that shows them, so `time` only anchors the answer.
+    fn video_frame(&self, asset: u32, time: f64) -> Option<(Texture, NextChange)>;
 }
 
 /// Where and how a scene is shown.
@@ -208,6 +212,14 @@ impl Evaluator<'_> {
                 self.watch(next.from_local(0.0, rate));
                 self.texture(n, parent, tex, *size, *crop, opacity, out);
             }
+            Kind::Video { asset, size, crop } => {
+                let Some((tex, next)) = self.resources.video_frame(*asset, t) else {
+                    self.incomplete = true;
+                    return;
+                };
+                self.watch(next);
+                self.texture(n, parent, tex, *size, *crop, opacity, out);
+            }
         }
     }
 
@@ -302,6 +314,10 @@ mod tests {
             let next = ((time * 10.0).floor() + 1.0) / 10.0;
             Some((Texture { key: TextureKey(asset as u64 + 200), source_size: Vec2::new(100.0, 100.0) }, NextChange::At(next)))
         }
+        fn video_frame(&self, asset: u32, time: f64) -> Option<(Texture, NextChange)> {
+            // 25 frames per second.
+            Some((Texture { key: TextureKey(asset as u64 + 300), source_size: Vec2::new(1920.0, 1080.0) }, NextChange::At(time + 0.04)))
+        }
     }
 
     struct Loading;
@@ -310,6 +326,9 @@ mod tests {
             None
         }
         fn animated_frame(&self, _: u32, _: f64) -> Option<(Texture, NextChange)> {
+            None
+        }
+        fn video_frame(&self, _: u32, _: f64) -> Option<(Texture, NextChange)> {
             None
         }
     }
@@ -455,6 +474,31 @@ mod tests {
             NextChange::At(t) => assert!((t - 1.3).abs() < 1e-9, "{t}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn video_frames_are_drawn_and_scheduled() {
+        let video = node(
+            3,
+            Transform::at_top_left(Vec2::ZERO),
+            Content::Video { asset: AssetId(1), size: Some(Vec2::new(1000.0, 500.0)), crop: None },
+        );
+        let s = scene(vec![video.clone()], &[3]);
+        assert!(s.is_animated());
+        assert_eq!(s.assets[0].kind, crate::compiled::AssetKind::Video);
+        let e = evaluate(&s, 2.0, &identity_view(), &Ready);
+        assert_eq!(e.next_change, NextChange::At(2.04));
+        let q = quads(&e.snapshot.items);
+        assert_eq!(q[0].source, QuadSource::Texture { key: TextureKey(300), wrap: Wrap::Clamp });
+        // Not decoded yet: drawn later, nothing scheduled.
+        assert!(evaluate(&s, 2.0, &identity_view(), &Loading).incomplete);
+
+        // The same file cannot also be shown as a picture.
+        let mut doc = SceneDocument::new(100, 100);
+        doc.assets = vec![Asset { id: AssetId(1), path: "clip.mp4".into() }];
+        doc.nodes = vec![video, node(4, Transform::default(), Content::Image { asset: AssetId(1), size: None, crop: None })];
+        doc.root = vec![NodeId(3), NodeId(4)];
+        assert!(doc.validate().is_err());
     }
 
     #[test]

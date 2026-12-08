@@ -84,6 +84,9 @@ impl Resources for Fixtures<'_> {
     fn animated_frame(&self, asset: u32, _time: f64) -> Option<(Texture, NextChange)> {
         self.image(asset).map(|t| (t, NextChange::Never))
     }
+    fn video_frame(&self, asset: u32, time: f64) -> Option<(Texture, NextChange)> {
+        self.animated_frame(asset, time)
+    }
 }
 
 fn golden_dir() -> PathBuf {
@@ -101,7 +104,7 @@ fn render(scene: &CompiledScene, t: f64, view: &View) -> Vec<u8> {
     let mut r = renderer().lock().unwrap_or_else(|e| e.into_inner());
     let snap = evaluate(scene, t, view, &Fixtures(scene)).snapshot;
     let Renderer { gpu, compositor, textures } = &mut *r;
-    render_to_rgba(gpu, compositor, textures, &snap, || {}, || {})
+    render_to_rgba(gpu, compositor, textures, &snap)
 }
 
 fn canvas_view(scene: &CompiledScene) -> View {

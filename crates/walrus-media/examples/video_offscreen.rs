@@ -9,7 +9,7 @@
 
 use std::time::{Duration, Instant};
 use walrus_core::{Affine2, Color, RectF, SizeU};
-use walrus_media::video::{SLOTS, VideoPlayer};
+use walrus_media::video::VideoPlayer;
 use walrus_render::interop::VideoInterop;
 use walrus_render::offscreen::render_to_rgba;
 use walrus_render::{BlendMode, Compositor, DrawItem, FrameSnapshot, Gpu, Quad, QuadSource, TextureKey, TextureStore, Wrap};
@@ -22,8 +22,8 @@ fn main() {
     let mut textures = TextureStore::new(&gpu.device);
     textures.init(&gpu.queue);
     let mut compositor = Compositor::new(&gpu.device, &textures);
-    let keys: [TextureKey; SLOTS] = std::array::from_fn(|i| TextureKey(1000 + i as u64));
-    let mut player = VideoPlayer::open(std::path::Path::new(&path), &gpu, &interop, &mut textures, keys, || {}).expect("open video");
+    let mut player =
+        VideoPlayer::open(std::path::Path::new(&path), &gpu, &interop, &mut textures, TextureKey(1000), || {}).expect("open video");
     let info = player.info().clone();
     let size = SizeU::new(info.size.width / 2, info.size.height / 2);
 
@@ -50,8 +50,7 @@ fn main() {
             })],
             cache_scope: None,
         };
-        let px =
-            render_to_rgba(&gpu, &mut compositor, &textures, &snap, || player.before_submit(&interop), || player.after_submit(&interop));
+        let px = render_to_rgba(&gpu, &mut compositor, &textures, &snap);
         rendered += 1;
         let counter = read_counter(&px, size);
         distinct.insert(counter);

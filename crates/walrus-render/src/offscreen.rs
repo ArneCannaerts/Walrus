@@ -7,17 +7,7 @@ use crate::{Compositor, FrameSnapshot, Gpu, TextureStore};
 pub const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 /// Renders `snapshot` and returns tightly packed sRGB RGBA8 rows.
-///
-/// `before_submit` / `after_submit` let callers bracket the submit (video
-/// fences, timing).
-pub fn render_to_rgba(
-    gpu: &Gpu,
-    compositor: &mut Compositor,
-    textures: &TextureStore,
-    snapshot: &FrameSnapshot,
-    before_submit: impl FnOnce(),
-    after_submit: impl FnOnce(),
-) -> Vec<u8> {
+pub fn render_to_rgba(gpu: &Gpu, compositor: &mut Compositor, textures: &TextureStore, snapshot: &FrameSnapshot) -> Vec<u8> {
     let size = snapshot.size;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("offscreen"),
@@ -51,9 +41,7 @@ pub fn render_to_rgba(
         },
         wgpu::Extent3d { width: size.width, height: size.height, depth_or_array_layers: 1 },
     );
-    before_submit();
     gpu.queue.submit([draw, enc.finish()]);
-    after_submit();
 
     let slice = buffer.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();

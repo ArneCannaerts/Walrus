@@ -229,6 +229,15 @@ pub enum Content {
         #[serde(default = "one", skip_serializing_if = "is_one")]
         speed: f32,
     },
+    /// A video file (hardware decoded, looping, no sound). Every node and
+    /// every monitor that shows the same file shows the same frame.
+    Video {
+        asset: AssetId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<Vec2>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop: Option<RectF>,
+    },
 }
 
 fn one() -> f32 {
@@ -248,7 +257,7 @@ impl Content {
 
     pub fn asset(&self) -> Option<AssetId> {
         match self {
-            Content::Image { asset, .. } | Content::AnimatedImage { asset, .. } => Some(*asset),
+            Content::Image { asset, .. } | Content::AnimatedImage { asset, .. } | Content::Video { asset, .. } => Some(*asset),
             _ => None,
         }
     }
@@ -365,6 +374,16 @@ impl SceneDocument {
         for n in &self.nodes {
             validate_node(n, &assets).map_err(|why| SceneError::Invalid(format!("{}: {why}", n.id)))?;
         }
+        // A file is either a video or a picture: they are decoded differently.
+        let videos: HashSet<AssetId> =
+            self.nodes.iter().filter_map(|n| matches!(n.content, Content::Video { .. }).then(|| n.content.asset()).flatten()).collect();
+        if let Some(n) = self
+            .nodes
+            .iter()
+            .find(|n| !matches!(n.content, Content::Video { .. }) && n.content.asset().is_some_and(|a| videos.contains(&a)))
+        {
+            return invalid(format!("{} shows a video asset as an image", n.id));
+        }
         Ok(())
     }
 }
@@ -401,7 +420,7 @@ fn validate_node(n: &Node, assets: &HashSet<AssetId>) -> Result<(), String> {
     match &n.content {
         Content::Group { .. } => {}
         Content::Solid { size, .. } => positive(*size, "size")?,
-        Content::Image { asset, size, crop } | Content::AnimatedImage { asset, size, crop, .. } => {
+        Content::Image { asset, size, crop } | Content::AnimatedImage { asset, size, crop, .. } | Content::Video { asset, size, crop } => {
             if !assets.contains(asset) {
                 return Err(format!("uses {asset}, which is not defined"));
             }

@@ -5,7 +5,10 @@
 //! runs on its own thread:
 //!
 //! 1. `IMFSourceReader::ReadSample` produces a GPU texture (hardware decode via
-//!    DXVA, converted to BGRA by the D3D11 video processor).
+//!    DXVA). We ask for NV12, the decoders' native format, so Media Foundation
+//!    inserts no video processor; the renderer converts to RGB. Only when the
+//!    decoder cannot produce NV12 (10-bit video) does the reader convert to
+//!    BGRA with the D3D11 video processor.
 //! 2. The D3D11 context waits (GPU-side) until the renderer released the slot,
 //!    copies the frame into the slot's shared texture and signals the ready fence.
 //!
@@ -18,10 +21,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use walrus_core::SizeU;
 use walrus_render::interop::SharedFence;
+use walrus_render::video::{FrameConverter, FrameFormat, YuvMatrix};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -104,7 +108,9 @@ fn unpack(v: u64) -> (u32, u32) {
 }
 
 impl Decoder {
-    pub(super) fn open(path: &Path, luid: LUID, ready: &SharedFence, release: &SharedFence) -> Result<Self> {
+    /// `nv12`: whether the renderer can take NV12 frames; if not, frames are
+    /// converted to BGRA by Media Foundation.
+    pub(super) fn open(path: &Path, luid: LUID, ready: &SharedFence, release: &SharedFence, nv12: bool) -> Result<Self> {
         if !path.is_file() {
             return Err(MediaError::Io {
                 path: path.display().to_string(),
@@ -126,7 +132,8 @@ impl Decoder {
             let attrs = attrs.ok_or_else(|| MediaError::Video("no attribute store".into()))?;
             attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager)?;
             attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-            // GPU colour conversion (NV12 -> BGRA) through the D3D11 video processor.
+            // Lets the reader convert to BGRA on the GPU when the decoder cannot
+            // produce NV12. With NV12 output it inserts nothing.
             attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
             attrs.SetUINT32(&MF_SOURCE_READER_DISABLE_DXVA, 0)?;
 
@@ -141,16 +148,31 @@ impl Decoder {
                 .map_err(|e| MediaError::Video(format!("{} has no video stream: {e}", path.display())))?;
             let frame_rate = native.GetUINT64(&MF_MT_FRAME_RATE).ok().map(unpack).and_then(|(n, d)| (d != 0).then(|| n as f64 / d as f64));
 
-            let out = MFCreateMediaType()?;
-            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_ARGB32)?;
-            reader
-                .SetCurrentMediaType(FIRST_VIDEO, None, &out)
-                .map_err(|e| MediaError::Video(format!("no decoder for {} on this PC: {e}", path.display())))?;
+            let output = |subtype: &GUID| -> windows::core::Result<()> {
+                let out = MFCreateMediaType()?;
+                out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                out.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+                reader.SetCurrentMediaType(FIRST_VIDEO, None, &out)
+            };
+            let nv12 = nv12 && output(&MFVideoFormat_NV12).is_ok();
+            if !nv12 {
+                output(&MFVideoFormat_ARGB32)
+                    .map_err(|e| MediaError::Video(format!("no decoder for {} on this PC: {e}", path.display())))?;
+            }
             let current = reader.GetCurrentMediaType(FIRST_VIDEO)?;
             let (w, h) = unpack(current.GetUINT64(&MF_MT_FRAME_SIZE)?);
-            let aperture = display_aperture(&current).unwrap_or(D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 });
+            let mut aperture = display_aperture(&current).unwrap_or(D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 });
             let size = SizeU::new(aperture.right - aperture.left, aperture.bottom - aperture.top);
+            let format = if nv12 {
+                FrameFormat::Nv12 { matrix: yuv_matrix(&current).unwrap_or(YuvMatrix::default_for(size)), full_range: full_range(&current) }
+            } else {
+                FrameFormat::Bgra
+            };
+            let slot_size = FrameConverter::slot_size(size, format);
+            // NV12 copies need even sizes; decoded surfaces are padded to
+            // whole macroblocks, so the rounded box stays inside them.
+            aperture.right = (aperture.left + slot_size.width).min(w);
+            aperture.bottom = (aperture.top + slot_size.height).min(h);
 
             let duration = reader
                 .GetPresentationAttribute(MEDIA_SOURCE, &MF_PD_DURATION)
@@ -162,14 +184,14 @@ impl Decoder {
 
             // Shared frame slots.
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: size.width,
-                Height: size.height,
+                Width: slot_size.width,
+                Height: slot_size.height,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Format: if nv12 { DXGI_FORMAT_NV12 } else { DXGI_FORMAT_B8G8R8A8_UNORM },
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                 CPUAccessFlags: 0,
                 MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
             };
@@ -201,7 +223,7 @@ impl Decoder {
                 ready_fence: ready_fence.ok_or_else(|| MediaError::Video("shared fence".into()))?,
                 release_fence: release_fence.ok_or_else(|| MediaError::Video("shared fence".into()))?,
                 aperture,
-                info: VideoInfo { size, frame_rate, duration, hardware },
+                info: VideoInfo { size, frame_rate, duration, hardware, format },
                 frame_duration: Duration::from_secs_f64(1.0 / frame_rate.unwrap_or(30.0).max(1.0)),
                 _runtime: runtime,
             })
@@ -318,6 +340,27 @@ fn display_aperture(t: &IMFMediaType) -> Option<D3D11_BOX> {
     let y = area.OffsetY.value.max(0) as u32;
     let (w, h) = (area.Area.cx.max(0) as u32, area.Area.cy.max(0) as u32);
     (w > 0 && h > 0).then_some(D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 })
+}
+
+/// The Y'CbCr matrix the file declares, if any.
+fn yuv_matrix(t: &IMFMediaType) -> Option<YuvMatrix> {
+    // SAFETY: plain attribute read.
+    let value = unsafe { t.GetUINT32(&MF_MT_YUV_MATRIX) }.ok()?;
+    let known = [
+        (MFVideoTransferMatrix_BT709, YuvMatrix::Bt709),
+        (MFVideoTransferMatrix_BT601, YuvMatrix::Bt601),
+        (MFVideoTransferMatrix_SMPTE240M, YuvMatrix::Smpte240m),
+        (MFVideoTransferMatrix_BT2020_10, YuvMatrix::Bt2020),
+        (MFVideoTransferMatrix_BT2020_12, YuvMatrix::Bt2020),
+    ];
+    known.into_iter().find(|(m, _)| m.0 == value as i32).map(|(_, matrix)| matrix)
+}
+
+/// Whether the file uses full-range (0-255) levels; studio range otherwise.
+fn full_range(t: &IMFMediaType) -> bool {
+    // SAFETY: plain attribute read.
+    let value = unsafe { t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.unwrap_or(0);
+    MFNominalRange(value as i32) == MFNominalRange_0_255
 }
 
 /// Best-effort check whether the active decoder MFT is a hardware one.

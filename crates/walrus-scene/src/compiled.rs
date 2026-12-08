@@ -20,7 +20,7 @@ use std::path::Path;
 use walrus_core::{Animatable, Color, RectF};
 
 /// Bump whenever the compiled types change shape.
-pub const CACHE_VERSION: u32 = 1;
+pub const CACHE_VERSION: u32 = 2;
 const MAGIC: [u8; 4] = *b"WLSC";
 const HEADER_LEN: usize = 16;
 
@@ -38,11 +38,19 @@ pub struct CompiledScene {
 pub struct CompiledAsset {
     /// Absolute path.
     pub path: String,
-    pub animated: bool,
+    pub kind: AssetKind,
     /// Largest size, in canvas units, at which any node shows this asset
     /// (including the largest scale its animations reach). `None` when some
     /// node shows it at its own pixel size, which is only known after decoding.
     pub max_extent: Option<Vec2>,
+}
+
+/// How an asset file is decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AssetKind {
+    Image,
+    AnimatedImage,
+    Video,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -69,6 +77,7 @@ pub enum Kind {
     Solid { size: Vec2, color: Animatable<Color> },
     Image { asset: u32, size: Option<Vec2>, crop: Option<RectF> },
     AnimatedImage { asset: u32, size: Option<Vec2>, crop: Option<RectF>, speed: f32 },
+    Video { asset: u32, size: Option<Vec2>, crop: Option<RectF> },
 }
 
 impl CompiledScene {
@@ -151,10 +160,16 @@ impl Compiler<'_> {
             Content::Group { .. } => Kind::Group,
             Content::Solid { size, color } => Kind::Solid { size: *size, color: color.clone() },
             Content::Image { asset, size, crop } => {
-                Kind::Image { asset: self.asset(*asset, false, *size, scale_bound), size: *size, crop: *crop }
+                Kind::Image { asset: self.asset(*asset, AssetKind::Image, *size, scale_bound), size: *size, crop: *crop }
             }
-            Content::AnimatedImage { asset, size, crop, speed } => {
-                Kind::AnimatedImage { asset: self.asset(*asset, true, *size, scale_bound), size: *size, crop: *crop, speed: *speed }
+            Content::AnimatedImage { asset, size, crop, speed } => Kind::AnimatedImage {
+                asset: self.asset(*asset, AssetKind::AnimatedImage, *size, scale_bound),
+                size: *size,
+                crop: *crop,
+                speed: *speed,
+            },
+            Content::Video { asset, size, crop } => {
+                Kind::Video { asset: self.asset(*asset, AssetKind::Video, *size, scale_bound), size: *size, crop: *crop }
             }
         };
         let own_animated = !(t.position.is_constant()
@@ -164,7 +179,7 @@ impl Compiler<'_> {
             && n.opacity.is_constant())
             || match &kind {
                 Kind::Solid { color, .. } => !color.is_constant(),
-                Kind::AnimatedImage { .. } => true,
+                Kind::AnimatedImage { .. } | Kind::Video { .. } => true,
                 Kind::Group | Kind::Image { .. } => false,
             };
 
@@ -191,11 +206,16 @@ impl Compiler<'_> {
         me.animated |= subtree_animated;
     }
 
-    fn asset(&mut self, id: crate::document::AssetId, animated: bool, size: Option<Vec2>, scale_bound: f32) -> u32 {
+    /// The index of asset `id`. Validation guarantees that a video asset is
+    /// used only as video; a file shown both as still and animated image is
+    /// decoded as animated.
+    fn asset(&mut self, id: crate::document::AssetId, kind: AssetKind, size: Option<Vec2>, scale_bound: f32) -> u32 {
         let extent = size.map(|s| s * scale_bound);
         if let Some(&i) = self.asset_index.get(&id) {
             let a = &mut self.assets[i as usize];
-            a.animated |= animated;
+            if kind == AssetKind::AnimatedImage {
+                a.kind = kind;
+            }
             a.max_extent = match (a.max_extent, extent) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 _ => None,
@@ -206,7 +226,7 @@ impl Compiler<'_> {
         let rel = &self.doc.asset(id).expect("validated asset").path;
         let path = self.scene_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         let i = self.assets.len() as u32;
-        self.assets.push(CompiledAsset { path: path.to_string_lossy().into_owned(), animated, max_extent: extent });
+        self.assets.push(CompiledAsset { path: path.to_string_lossy().into_owned(), kind, max_extent: extent });
         self.asset_index.insert(id, i);
         i
     }

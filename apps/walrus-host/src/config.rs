@@ -1,12 +1,17 @@
 //! The host's settings file (`%APPDATA%\Walrus\settings.toml`).
 //!
-//! Which image or scene each monitor shows and how it is fitted. Monitors are
-//! matched by identity (see [`walrus_core::MonitorId`]), so an entry follows
-//! its monitor across reboots, port changes and re-plugging. Monitors without
-//! an entry use the `[wallpaper]` defaults.
+//! Which image, video or scene each monitor shows and how it is fitted.
+//! Monitors are matched by identity (see [`walrus_core::MonitorId`]), so an
+//! entry follows its monitor across reboots, port changes and re-plugging.
+//! Monitors without an entry use the `[wallpaper]` defaults.
+//!
+//! Monitors can be put in a `[[group]]`: a spanned group shows one wallpaper
+//! across all its monitors, a mirrored group shows the same wallpaper on each.
 
+use glam::Vec2;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use walrus_core::span::{self, SpanLayout, SpanMember, SpanPlacement};
 use walrus_core::{Color, FitMode, FocalPoint, MonitorId, MonitorInfo, match_monitors};
 
 /// Current version of the file format. Older files are migrated on load.
@@ -31,6 +36,9 @@ pub struct Config {
     /// Defaults for every monitor.
     #[serde(default)]
     pub wallpaper: WallpaperSpec,
+    /// Monitor groups (span or mirror).
+    #[serde(default, rename = "group", skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<GroupEntry>,
     /// Per-monitor overrides.
     #[serde(default, rename = "monitor", skip_serializing_if = "Vec::is_empty")]
     pub monitors: Vec<MonitorEntry>,
@@ -51,6 +59,9 @@ pub struct WallpaperSpec {
     /// Scene: a `scene.json` file, or the folder that holds one. Replaces `image`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scene: Option<PathBuf>,
+    /// Video file (MP4 and whatever else Windows can decode), looping, silent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fit: Option<FitMode>,
     /// Point of interest, `[x, y]` in 0..1 of the image; cropping keeps it in view.
@@ -69,17 +80,55 @@ impl WallpaperSpec {
     /// scene) is inherited as a whole: a monitor that sets an image does not
     /// also inherit a default scene.
     fn over(&self, base: &WallpaperSpec) -> WallpaperSpec {
-        let own_content = self.image.is_some() || self.scene.is_some();
-        let content = if own_content { self } else { base };
+        let content = if self.has_content() { self } else { base };
         WallpaperSpec {
             image: content.image.clone(),
             scene: content.scene.clone(),
+            video: content.video.clone(),
             fit: self.fit.or(base.fit),
             focal: self.focal.or(base.focal),
             scale: self.scale.or(base.scale),
             background: self.background.or(base.background),
         }
     }
+
+    fn has_content(&self) -> bool {
+        self.image.is_some() || self.scene.is_some() || self.video.is_some()
+    }
+
+    fn has_style(&self) -> bool {
+        self.fit.is_some() || self.focal.is_some() || self.scale.is_some()
+    }
+
+    fn paths_mut(&mut self) -> [&mut Option<PathBuf>; 3] {
+        [&mut self.image, &mut self.scene, &mut self.video]
+    }
+}
+
+/// How a group shows its wallpaper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupMode {
+    /// One wallpaper across all monitors of the group.
+    Span,
+    /// The same wallpaper on each monitor, fitted to each.
+    Mirror,
+}
+
+/// One `[[group]]` table.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupEntry {
+    /// Referenced by `group = "..."` in `[[monitor]]` tables.
+    pub name: String,
+    pub mode: GroupMode,
+    /// For `span`: line monitors up by their desktop arrangement in pixels,
+    /// or by their real size in millimetres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<SpanLayout>,
+    /// The group's wallpaper. Unset fields come from `[wallpaper]`.
+    #[serde(flatten)]
+    pub wallpaper: WallpaperSpec,
 }
 
 /// One `[[monitor]]` table: identity fields plus overrides.
@@ -102,10 +151,22 @@ pub struct MonitorEntry {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub device_path: String,
 
+    /// The `[[group]]` this monitor belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Top-left corner in millimetres, for spans with `layout = "physical"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_mm: Option<[f32; 2]>,
+    /// Visible size in millimetres, when the monitor reports a wrong one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_mm: Option<[f32; 2]>,
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scene: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fit: Option<FitMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,6 +203,7 @@ impl MonitorEntry {
         WallpaperSpec {
             image: self.image.clone(),
             scene: self.scene.clone(),
+            video: self.video.clone(),
             fit: self.fit,
             focal: self.focal,
             scale: self.scale,
@@ -150,17 +212,38 @@ impl MonitorEntry {
     }
 }
 
+/// What a monitor shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Content {
+    /// The picture Windows itself uses.
+    #[default]
+    WindowsWallpaper,
+    Image(PathBuf),
+    Scene(PathBuf),
+    Video(PathBuf),
+}
+
 /// Fully resolved settings for one monitor.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Wallpaper {
-    /// `None` (and no scene): use the Windows wallpaper.
-    pub image: Option<PathBuf>,
-    /// A scene to show instead of an image.
-    pub scene: Option<PathBuf>,
+    pub content: Content,
     pub fit: FitMode,
     pub focal: FocalPoint,
     pub scale: f32,
     pub background: Color,
+    /// Set when the monitor shows its part of a spanned wallpaper: the
+    /// content is fitted to the span, not to the monitor.
+    pub span: Option<SpanPlacement>,
+}
+
+impl Wallpaper {
+    pub fn scene(&self) -> Option<&Path> {
+        if let Content::Scene(p) = &self.content { Some(p) } else { None }
+    }
+
+    pub fn video(&self) -> Option<&Path> {
+        if let Content::Video(p) = &self.content { Some(p) } else { None }
+    }
 }
 
 impl Config {
@@ -187,10 +270,13 @@ impl Config {
 
     fn validate(&self, path: &Path) -> Result<(), ConfigError> {
         let err = |message: String| Err(ConfigError::Parse { path: path.to_owned(), message });
-        let specs = std::iter::once(&self.wallpaper).cloned().chain(self.monitors.iter().map(MonitorEntry::spec));
+        let specs = std::iter::once(&self.wallpaper)
+            .cloned()
+            .chain(self.groups.iter().map(|g| g.wallpaper.clone()))
+            .chain(self.monitors.iter().map(MonitorEntry::spec));
         for spec in specs {
-            if spec.image.is_some() && spec.scene.is_some() {
-                return err("set either `image` or `scene`, not both".into());
+            if [spec.image.is_some(), spec.scene.is_some(), spec.video.is_some()].into_iter().filter(|b| *b).count() > 1 {
+                return err("set only one of `image`, `scene` and `video`".into());
             }
             if let Some([x, y]) = spec.focal
                 && (!(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y))
@@ -203,9 +289,44 @@ impl Config {
                 return err(format!("scale must be a positive number, got {s}"));
             }
         }
+        for (i, g) in self.groups.iter().enumerate() {
+            if g.name.is_empty() {
+                return err(format!("[[group]] #{} needs a `name`", i + 1));
+            }
+            if self.groups[..i].iter().any(|o| o.name == g.name) {
+                return err(format!("there are two groups named {:?}", g.name));
+            }
+            if g.mode == GroupMode::Mirror && g.layout.is_some() {
+                return err(format!("group {:?}: `layout` is only for `mode = \"span\"`", g.name));
+            }
+        }
         for (i, m) in self.monitors.iter().enumerate() {
+            let label = m.name.clone().unwrap_or_else(|| format!("#{}", i + 1));
             if m.manufacturer.is_empty() && m.device_path.is_empty() {
-                return err(format!("[[monitor]] #{} needs `manufacturer` and `product`, or `device_path`", i + 1));
+                return err(format!("[[monitor]] {label} needs `manufacturer` and `product`, or `device_path`"));
+            }
+            for (field, v) in [("position_mm", m.position_mm), ("size_mm", m.size_mm)] {
+                if let Some([x, y]) = v
+                    && !(x.is_finite() && y.is_finite())
+                {
+                    return err(format!("[[monitor]] {label}: {field} must be two numbers"));
+                }
+            }
+            if let Some([w, h]) = m.size_mm
+                && !(w > 0.0 && h > 0.0)
+            {
+                return err(format!("[[monitor]] {label}: size_mm must be positive"));
+            }
+            let Some(name) = &m.group else { continue };
+            let Some(g) = self.groups.iter().find(|g| &g.name == name) else {
+                return err(format!("[[monitor]] {label} is in group {name:?}, which is not defined"));
+            };
+            let spec = m.spec();
+            if spec.has_content() {
+                return err(format!("[[monitor]] {label} is in group {name:?}; set the wallpaper on the group"));
+            }
+            if g.mode == GroupMode::Span && spec.has_style() {
+                return err(format!("[[monitor]] {label} is in spanned group {name:?}; set fit, focal and scale on the group"));
             }
         }
         Ok(())
@@ -217,11 +338,12 @@ impl Config {
                 *path = dir.join(&*path);
             }
         };
-        fix(&mut self.wallpaper.image);
-        fix(&mut self.wallpaper.scene);
+        self.wallpaper.paths_mut().into_iter().for_each(fix);
+        for g in &mut self.groups {
+            g.wallpaper.paths_mut().into_iter().for_each(fix);
+        }
         for m in &mut self.monitors {
-            fix(&mut m.image);
-            fix(&mut m.scene);
+            [&mut m.image, &mut m.scene, &mut m.video].into_iter().for_each(fix);
         }
     }
 
@@ -235,20 +357,65 @@ impl Config {
                 per_monitor[i] = Some(entry);
             }
         }
-        per_monitor
-            .into_iter()
+        let group_of = |entry: Option<&MonitorEntry>| entry.and_then(|e| self.groups.iter().find(|g| Some(&g.name) == e.group.as_ref()));
+
+        let mut out: Vec<Wallpaper> = per_monitor
+            .iter()
             .map(|entry| {
-                let spec = entry.map(|e| e.spec().over(&self.wallpaper)).unwrap_or_else(|| self.wallpaper.clone());
-                Wallpaper {
-                    image: spec.image,
-                    scene: spec.scene,
-                    fit: spec.fit.unwrap_or_default(),
-                    focal: spec.focal.map(|[x, y]| FocalPoint { x, y }).unwrap_or_default(),
-                    scale: spec.scale.unwrap_or(1.0),
-                    background: spec.background.unwrap_or(Color::BLACK),
-                }
+                let spec = match (entry, group_of(*entry)) {
+                    (Some(e), Some(g)) => e.spec().over(&g.wallpaper.over(&self.wallpaper)),
+                    (Some(e), None) => e.spec().over(&self.wallpaper),
+                    (None, _) => self.wallpaper.clone(),
+                };
+                resolved(spec)
             })
-            .collect()
+            .collect();
+
+        // Spanned groups: place the connected members in one span.
+        for g in self.groups.iter().filter(|g| g.mode == GroupMode::Span) {
+            let members: Vec<usize> =
+                (0..monitors.len()).filter(|&i| group_of(per_monitor[i]).is_some_and(|mg| mg.name == g.name)).collect();
+            if members.len() < 2 {
+                continue; // a span of one monitor is that monitor
+            }
+            let span_members: Vec<SpanMember> = members
+                .iter()
+                .map(|&i| {
+                    let e = per_monitor[i].expect("members have entries");
+                    SpanMember {
+                        desktop: monitors[i].desktop_rect,
+                        physical_mm: e.size_mm.map(Vec2::from).or(monitors[i].physical_mm),
+                        position_mm: e.position_mm.map(Vec2::from),
+                    }
+                })
+                .collect();
+            let wanted = g.layout.unwrap_or_default();
+            let (placements, used) = span::place(&span_members, wanted);
+            if used != wanted {
+                tracing::warn!("group {:?}: a monitor does not report its size; spanning by desktop pixels instead", g.name);
+            }
+            for (&i, p) in members.iter().zip(placements) {
+                out[i].span = Some(p);
+            }
+        }
+        out
+    }
+}
+
+fn resolved(spec: WallpaperSpec) -> Wallpaper {
+    let content = match (spec.image, spec.scene, spec.video) {
+        (Some(p), _, _) => Content::Image(p),
+        (_, Some(p), _) => Content::Scene(p),
+        (_, _, Some(p)) => Content::Video(p),
+        _ => Content::WindowsWallpaper,
+    };
+    Wallpaper {
+        content,
+        fit: spec.fit.unwrap_or_default(),
+        focal: spec.focal.map(|[x, y]| FocalPoint { x, y }).unwrap_or_default(),
+        scale: spec.scale.unwrap_or(1.0),
+        background: spec.background.unwrap_or(Color::BLACK),
+        span: None,
     }
 }
 
@@ -262,6 +429,7 @@ format_version = 1
 [wallpaper]
 # image = 'C:\Users\you\Pictures\wallpaper.jpg'   # relative paths: next to this file
 # scene = 'C:\Users\you\Walrus\Aurora'            # a folder with scene.json, instead of an image
+# video = 'C:\Users\you\Videos\waves.mp4'         # or a video (loops, no sound)
 fit = "cover"            # cover | contain | fill | center | tile
 focal = [0.5, 0.5]       # point of the image to keep in view when cropping (0..1)
 background = "#000000"   # shown around `contain` and `center`
@@ -277,11 +445,25 @@ background = "#000000"   # shown around `contain` and `center`
 # connector = 4352
 # image = 'C:\Users\you\Pictures\tall.jpg'
 # focal = [0.5, 0.3]
+#
+# Groups show one wallpaper over several monitors. Add `group = "desk"` to
+# each monitor's table.
+#
+# [[group]]
+# name = "desk"
+# mode = "span"          # span: one picture across all | mirror: the same on each
+# layout = "physical"    # span by real size (millimetres) | "desktop": by pixels
+# video = 'C:\Users\you\Videos\panorama.mp4'
+#
+# For `layout = "physical"`, a monitor table may also set
+# position_mm = [600, 40]   # top-left corner, to account for bezels and height
+# size_mm = [597, 336]      # if the monitor reports a wrong size
 "##;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Vec2;
     use walrus_core::{RectI, Rotation};
 
     fn monitor(manufacturer: &str, product: u16, connector: u32, path: &str) -> MonitorInfo {
@@ -299,6 +481,13 @@ mod tests {
         }
     }
 
+    fn image(w: &Wallpaper) -> &Path {
+        match &w.content {
+            Content::Image(p) => p,
+            other => panic!("not an image: {other:?}"),
+        }
+    }
+
     #[test]
     fn default_file_parses() {
         let c = Config::parse(DEFAULT_FILE, Path::new("C:/cfg/settings.toml")).unwrap();
@@ -313,7 +502,14 @@ mod tests {
         let w = c.resolve(&[monitor("DEL", 1, 1, "a")]);
         assert_eq!(
             w[0],
-            Wallpaper { image: None, scene: None, fit: FitMode::Cover, focal: FocalPoint::CENTER, scale: 1.0, background: Color::BLACK }
+            Wallpaper {
+                content: Content::WindowsWallpaper,
+                fit: FitMode::Cover,
+                focal: FocalPoint::CENTER,
+                scale: 1.0,
+                background: Color::BLACK,
+                span: None
+            }
         );
     }
 
@@ -333,8 +529,8 @@ mod tests {
         let c = Config::parse(text, Path::new("C:/cfg/settings.toml")).unwrap();
         let mons = [monitor("IVM", 0x5641, 1, "x"), monitor("DEL", 0x41A2, 7, "y")];
         let w = c.resolve(&mons);
-        assert_eq!(w[0].image.as_deref(), Some(Path::new("C:/cfg/default.png")));
-        assert_eq!(w[1].image.as_deref(), Some(Path::new(r"C:\pics\tall.jpg")));
+        assert_eq!(image(&w[0]), Path::new("C:/cfg/default.png"));
+        assert_eq!(image(&w[1]), Path::new(r"C:\pics\tall.jpg"));
         assert_eq!(w[1].focal, FocalPoint { x: 0.5, y: 0.25 });
         // Inherited from [wallpaper].
         assert_eq!(w[1].background, Color::parse_hex("#202020").unwrap());
@@ -353,8 +549,8 @@ mod tests {
         "#;
         let c = Config::parse(text, Path::new("/cfg/settings.toml")).unwrap();
         let w = c.resolve(&[monitor("DEL", 1, 0, "a"), monitor("IVM", 2, 0, "b")]);
-        assert!(w[0].scene.is_none() && w[0].image.as_ref().unwrap().ends_with("still.png"));
-        assert!(w[1].image.is_none() && w[1].scene.as_ref().unwrap().ends_with("aurora"));
+        assert!(image(&w[0]).ends_with("still.png"));
+        assert!(w[1].scene().unwrap().ends_with("aurora"));
     }
 
     #[test]
@@ -373,8 +569,8 @@ mod tests {
         "#;
         let c = Config::parse(text, Path::new("/cfg/settings.toml")).unwrap();
         let w = c.resolve(&[monitor("DEL", 1, 1, "p1"), monitor("DEL", 1, 2, "p2")]);
-        assert!(w[0].image.as_ref().unwrap().ends_with("a.png"));
-        assert!(w[1].image.as_ref().unwrap().ends_with("b.png"));
+        assert!(image(&w[0]).ends_with("a.png"));
+        assert!(image(&w[1]).ends_with("b.png"));
     }
 
     #[test]
@@ -387,9 +583,72 @@ mod tests {
             "[[monitor]]\nimage = \"x.png\"",
             "[wallpaper]\nimage = \"x.png\"\nscene = \"s\"",
             "format_version = 99",
+            "[wallpaper]\nvideo = \"x.mp4\"\nscene = \"s\"",
+            // Groups: unknown group, content on a member, style on a span member,
+            // layout on a mirror, unknown mode.
+            "[[monitor]]\nmanufacturer = \"A\"\ngroup = \"g\"",
+            "[[group]]\nname = \"g\"\nmode = \"mirror\"\n[[monitor]]\nmanufacturer = \"A\"\ngroup = \"g\"\nimage = \"x.png\"",
+            "[[group]]\nname = \"g\"\nmode = \"span\"\n[[monitor]]\nmanufacturer = \"A\"\ngroup = \"g\"\nfit = \"contain\"",
+            "[[group]]\nname = \"g\"\nmode = \"mirror\"\nlayout = \"physical\"",
+            "[[group]]\nname = \"g\"\nmode = \"zoom\"",
         ] {
             assert!(Config::parse(bad, Path::new("settings.toml")).is_err(), "accepted: {bad}");
         }
+    }
+
+    #[test]
+    fn spanned_group_places_its_monitors() {
+        let text = r#"
+            [wallpaper]
+            image = "default.png"
+            [[group]]
+            name = "desk"
+            mode = "span"
+            video = "pano.mp4"
+            fit = "contain"
+            [[monitor]]
+            manufacturer = "DEL"
+            product = 1
+            group = "desk"
+            [[monitor]]
+            manufacturer = "DEL"
+            product = 2
+            group = "desk"
+        "#;
+        let c = Config::parse(text, Path::new("/cfg/settings.toml")).unwrap();
+        let mut right = monitor("DEL", 2, 0, "b");
+        right.desktop_rect = RectI::new(1920, 0, 1920, 1080);
+        let w = c.resolve(&[monitor("DEL", 1, 0, "a"), right, monitor("IVM", 3, 0, "c")]);
+        assert!(w[0].video().unwrap().ends_with("pano.mp4") && w[1].video() == w[0].video());
+        assert_eq!(w[0].fit, FitMode::Contain);
+        let (a, b) = (w[0].span.unwrap(), w[1].span.unwrap());
+        assert_eq!(a.span, Vec2::new(3840.0, 1080.0));
+        assert_eq!(b.rect.x, 1920.0);
+        // Not in the group: the defaults, not spanned.
+        assert!(image(&w[2]).ends_with("default.png") && w[2].span.is_none());
+        // With one member connected there is nothing to span.
+        let w = c.resolve(&[monitor("DEL", 1, 0, "a")]);
+        assert!(w[0].span.is_none() && w[0].video().is_some());
+    }
+
+    #[test]
+    fn mirrored_members_may_fit_differently() {
+        let text = r#"
+            [[group]]
+            name = "same"
+            mode = "mirror"
+            scene = "aurora"
+            [[monitor]]
+            manufacturer = "DEL"
+            product = 1
+            group = "same"
+            focal = [0.2, 0.5]
+        "#;
+        let c = Config::parse(text, Path::new("/cfg/settings.toml")).unwrap();
+        let w = c.resolve(&[monitor("DEL", 1, 0, "a")]);
+        assert!(w[0].scene().unwrap().ends_with("aurora"));
+        assert_eq!(w[0].focal, FocalPoint { x: 0.2, y: 0.5 });
+        assert!(w[0].span.is_none());
     }
 
     #[test]

@@ -16,7 +16,7 @@ mod sampler;
 
 use std::time::Instant;
 use walrus_core::{Affine2, Color, FitMode, FocalPoint, RectF, fit_source};
-use walrus_media::video::{SLOTS, VideoPlayer};
+use walrus_media::video::VideoPlayer;
 use walrus_platform::wait::Waiter;
 use walrus_platform::{Platform, PlatformCommand, PlatformEvent};
 use walrus_render::interop::VideoInterop;
@@ -49,9 +49,8 @@ fn main() {
     let mut compositor = Compositor::new(&gpu.device, &textures);
     let waiter = Waiter::new().unwrap();
     let wake = waiter.waker();
-    let keys: [TextureKey; SLOTS] = std::array::from_fn(|i| TextureKey(1 + i as u64));
     let mut player =
-        VideoPlayer::open(std::path::Path::new(&path), &gpu, &interop, &mut textures, keys, move || wake.wake()).expect("video");
+        VideoPlayer::open(std::path::Path::new(&path), &gpu, &interop, &mut textures, TextureKey(1), move || wake.wake()).expect("video");
     let vsize = player.info().size.as_vec2();
     let mut surfaces: Vec<OutputSurface> =
         outputs.iter().map(|o| OutputSurface::new(&gpu, o.hwnd, o.monitor.desktop_rect.size()).unwrap()).collect();
@@ -92,13 +91,7 @@ fn main() {
                 commands.push(compositor.encode(&gpu.device, &gpu.queue, &textures, &snap, frame.view(), SURFACE_VIEW_FORMAT));
                 frames.push(frame);
             }
-            if !novideo {
-                player.before_submit(&interop);
-            }
             present_frames(&gpu, commands, frames);
-            if !novideo {
-                player.after_submit(&interop);
-            }
             frames_drawn += 1;
         }
         while events.try_recv().is_ok() {}

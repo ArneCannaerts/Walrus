@@ -14,9 +14,10 @@ pub mod interop;
 pub mod offscreen;
 mod surface;
 mod textures;
+pub mod video;
 
 pub use compositor::Compositor;
-pub use gpu::{Gpu, GpuError};
+pub use gpu::{AdapterId, AdapterOutputs, Gpu, GpuError, display_adapter, pick_display_adapter};
 pub use surface::{AcquiredFrame, OutputSurface, PresentOutcome, present_frames};
 pub use textures::{GpuImage, SampleFlags, TextureStore};
 pub use walrus_scene::snapshot::{BlendMode, CacheKey, DrawItem, FrameSnapshot, Quad, QuadSource, TextureKey, Wrap};

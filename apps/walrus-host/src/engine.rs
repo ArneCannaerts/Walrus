@@ -2,16 +2,21 @@
 //! plus swapchain) per monitor, and draws only when something changed.
 //!
 //! Everything here runs on one thread. It sleeps on a [`Waiter`] that the
-//! platform thread and the image loader wake, and, when a scene animates,
-//! until the earliest time any visible output next changes. A static
-//! wallpaper costs nothing between changes: no timers, no polling.
+//! platform thread, the image loader and video decoders wake, and, when
+//! something animates, until the earliest time any visible output next
+//! changes. A static wallpaper costs nothing between changes: no timers, no
+//! polling.
+//!
+//! Content is fitted to a *target*: the output itself, or for a spanned
+//! group the whole span, of which each output then draws its own part.
 
-use crate::config::{Config, DEFAULT_FILE, Wallpaper};
+use crate::config::{Config, Content, DEFAULT_FILE, Wallpaper};
 use crate::images::{ImageKind, ImageLoader, ImageRef, ImageSet, ImageState, Need};
 use crate::scenes::{self, LoadedScene};
+use crate::videos::{VideoFrame, VideoSet};
 use anyhow::Context;
 use crossbeam_channel::Receiver;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +31,7 @@ use walrus_render::{
     TextureStore, Wrap, present_frames,
 };
 use walrus_scene::CompiledScene;
+use walrus_scene::compiled::AssetKind;
 use walrus_scene::eval::{CacheScope, Resources, Texture, View, evaluate};
 
 /// Highest frame rate for continuously animating content (the Balanced
@@ -109,6 +115,8 @@ pub struct Engine {
     events: Receiver<PlatformEvent>,
     waiter: Waiter,
     device_lost: Arc<AtomicBool>,
+    /// Declared before the renderer: players release their GPU objects first.
+    videos: VideoSet,
     renderer: Option<Renderer>,
     loader: ImageLoader,
     images: ImageSet,
@@ -127,6 +135,8 @@ pub struct Engine {
     next_cache_scope: u64,
     /// Whether the platform currently tracks window visibility.
     tracking_visibility: bool,
+    /// Set when the monitors now hang off another GPU (e.g. a docked laptop).
+    change_gpu: bool,
     user_paused: bool,
     display_off: bool,
     session_inactive: bool,
@@ -150,6 +160,7 @@ impl Engine {
             events,
             waiter,
             device_lost,
+            videos: VideoSet::default(),
             renderer: Some(renderer),
             loader,
             images: ImageSet::default(),
@@ -163,6 +174,7 @@ impl Engine {
             cache_epoch: 0,
             next_cache_scope: 0,
             tracking_visibility: false,
+            change_gpu: false,
             user_paused: false,
             display_off: false,
             session_inactive: false,
@@ -177,7 +189,9 @@ impl Engine {
                 self.handle(event);
             }
             if self.device_lost.swap(false, Ordering::SeqCst) {
-                self.rebuild_renderer()?;
+                self.rebuild_renderer("after device loss")?;
+            } else if std::mem::take(&mut self.change_gpu) {
+                self.rebuild_renderer("on the GPU that now drives the most monitors")?;
             }
             while let Some(loaded) = self.loader.try_recv() {
                 let Some(r) = &mut self.renderer else { break };
@@ -189,7 +203,14 @@ impl Engine {
             if self.quit {
                 break;
             }
+            let invisible = self.display_off || self.session_inactive;
+            if let Some(r) = &mut self.renderer
+                && self.videos.set_suspended(invisible, &r.gpu, &mut r.textures, &self.waiter.waker())
+            {
+                self.cache_epoch += 1;
+            }
             let now = Instant::now();
+            self.sync_videos(now);
             for o in &mut self.outputs {
                 // Covered outputs skip animation frames; they catch up when uncovered.
                 if o.occlusion == Occlusion::Visible && o.next_due.is_some_and(|due| due <= now) {
@@ -219,12 +240,37 @@ impl Engine {
         self.outputs.iter_mut().for_each(|o| o.dirty = true);
     }
 
+    /// Whether animated content may advance at all.
+    fn animation_allowed(&self) -> bool {
+        !(self.user_paused || self.display_off || self.session_inactive)
+    }
+
     /// The earliest time a visible output needs a frame, if any.
     fn next_deadline(&self) -> Option<Instant> {
-        if self.user_paused || self.display_off || self.session_inactive {
+        if !self.animation_allowed() {
             return None;
         }
         self.outputs.iter().filter(|o| o.occlusion == Occlusion::Visible).filter_map(|o| o.next_due).min()
+    }
+
+    /// Plays the videos some visible output shows, pauses the others, and
+    /// schedules outputs for frames that have been decoded since they last
+    /// drew.
+    fn sync_videos(&mut self, now: Instant) {
+        let allowed = self.animation_allowed();
+        let mut playing: HashSet<&Path> = HashSet::new();
+        for o in &mut self.outputs {
+            let visible = allowed && o.occlusion == Occlusion::Visible;
+            for path in videos_of(&self.scenes, &o.wallpaper) {
+                if visible {
+                    playing.insert(path);
+                    if let Some(t) = self.videos.next_frame_at(path) {
+                        o.next_due = Some(o.next_due.map_or(t, |d| d.min(t)));
+                    }
+                }
+            }
+        }
+        self.videos.set_playing(&playing, now);
     }
 
     fn handle(&mut self, event: PlatformEvent) {
@@ -319,14 +365,7 @@ impl Engine {
                     self.next_cache_scope += 1;
                     self.outputs.push(Output {
                         monitor: m.clone(),
-                        wallpaper: Wallpaper {
-                            image: None,
-                            scene: None,
-                            fit: FitMode::Cover,
-                            focal: Default::default(),
-                            scale: 1.0,
-                            background: Default::default(),
-                        },
+                        wallpaper: Wallpaper::default(),
                         window: None,
                         surface: None,
                         occlusion: Occlusion::Visible,
@@ -338,6 +377,13 @@ impl Engine {
             }
         }
         self.monitors = list;
+        // Monitors may now hang off another GPU (docking a laptop, a new cable).
+        if let Some(r) = &self.renderer
+            && let (Some(current), Some(best)) = (r.gpu.adapter_id, walrus_render::display_adapter())
+            && current != best
+        {
+            self.change_gpu = true;
+        }
         self.apply_config();
         let _ = self.platform().send(PlatformCommand::SyncOutputs(self.monitors.clone()));
     }
@@ -406,9 +452,9 @@ impl Engine {
         self.cache_epoch += 1;
 
         // Scenes: keep the ones still shown, load new ones.
-        self.scenes.retain(|path, _| self.outputs.iter().any(|o| o.wallpaper.scene.as_deref() == Some(path)));
+        self.scenes.retain(|path, _| self.outputs.iter().any(|o| o.wallpaper.scene() == Some(path.as_path())));
         for o in &self.outputs {
-            let Some(path) = &o.wallpaper.scene else { continue };
+            let Some(path) = o.wallpaper.scene() else { continue };
             if self.scenes.contains_key(path) {
                 continue;
             }
@@ -419,7 +465,7 @@ impl Engine {
                     None
                 }
             };
-            self.scenes.insert(path.clone(), rt);
+            self.scenes.insert(path.to_owned(), rt);
         }
 
         let mut needs: HashMap<ImageRef, Need> = HashMap::new();
@@ -428,18 +474,18 @@ impl Engine {
             *entry = entry.union(need);
         };
         for o in &self.outputs {
-            let size = o.monitor.desktop_rect.size();
+            // Images are decoded for the target they are fitted to (for a
+            // span, the whole span).
+            let size = fit_target(o).0;
             if let Some(scene) = scene_of(&self.scenes, &o.wallpaper) {
                 let view = scene_view(scene, size, &o.wallpaper);
                 let m = view.canvas_to_output.0;
                 let scale = (m.x_axis.x * m.y_axis.y - m.x_axis.y * m.y_axis.x).abs().sqrt();
-                for a in &scene.assets {
+                for a in scene.assets.iter().filter(|a| a.kind != AssetKind::Video) {
                     let need = a.max_extent.map(|e| SizeU::new((e.x * scale).ceil() as u32, (e.y * scale).ceil() as u32));
                     add(asset_ref(a), Need(need));
                 }
-            } else if o.wallpaper.scene.is_none()
-                && let Some(path) = image_path(&o.wallpaper, &self.windows_wallpaper)
-            {
+            } else if let Some(path) = image_path(&o.wallpaper, &self.windows_wallpaper) {
                 let need = match o.wallpaper.fit {
                     FitMode::Cover | FitMode::Contain | FitMode::Fill => Need(Some(size)),
                     FitMode::Center | FitMode::Tile => Need(None),
@@ -447,11 +493,19 @@ impl Engine {
                 add((path.to_owned(), ImageKind::Still), need);
             }
         }
+        let wanted_videos: HashSet<PathBuf> =
+            self.outputs.iter().flat_map(|o| videos_of(&self.scenes, &o.wallpaper)).map(Path::to_owned).collect();
         if let Some(r) = &mut self.renderer {
             self.images.plan(&needs, &self.loader, &mut r.textures);
+            if self.videos.plan(&wanted_videos, &r.gpu, &mut r.textures, &self.waiter.waker()) {
+                self.cache_epoch += 1;
+            }
         }
 
-        let animating = self.outputs.iter().any(|o| scene_of(&self.scenes, &o.wallpaper).is_some_and(CompiledScene::is_animated));
+        let animating = self
+            .outputs
+            .iter()
+            .any(|o| o.wallpaper.video().is_some() || scene_of(&self.scenes, &o.wallpaper).is_some_and(CompiledScene::is_animated));
         if animating != self.tracking_visibility {
             self.tracking_visibility = animating;
             tracing::debug!("window visibility tracking {}", if animating { "on" } else { "off" });
@@ -467,33 +521,46 @@ impl Engine {
             return;
         }
         let Some(r) = &mut self.renderer else { return };
+        if !self.outputs.iter().any(|o| o.dirty) {
+            return;
+        }
         r.compositor.begin_frame();
+        let now = Instant::now();
+        self.videos.update(now);
         let mut commands = Vec::new();
         let mut frames = Vec::new();
         let mut drawn = Vec::new();
         let mut retry = false;
-        let now = Instant::now();
         for (i, o) in self.outputs.iter_mut().enumerate() {
             if !o.dirty {
                 continue;
             }
             let scene = scene_runtime(&self.scenes, &o.wallpaper);
-            let image = match (&o.wallpaper.scene, scene) {
-                (Some(_), Some(rt)) => {
-                    // Draw once every asset is decoded, so the scene does not
-                    // appear piece by piece.
-                    if rt.loaded.scene.assets.iter().any(|a| self.images.is_loading(&asset_ref(a))) {
+            // What to draw. Waits (`continue`) until the content is decoded,
+            // so nothing appears piece by piece or flashes the background.
+            let flat = match (&o.wallpaper.content, scene) {
+                (Content::Scene(_), Some(rt)) => {
+                    let loading = rt.loaded.scene.assets.iter().any(|a| match a.kind {
+                        AssetKind::Video => self.videos.frame(Path::new(&a.path)).is_none() && !self.videos.failed(Path::new(&a.path)),
+                        _ => self.images.is_loading(&asset_ref(a)),
+                    });
+                    if loading {
                         continue;
                     }
-                    None
+                    Flat::Nothing
                 }
-                (Some(_), None) => None, // failed to load: background only
-                (None, _) => match image_path(&o.wallpaper, &self.windows_wallpaper) {
+                (Content::Scene(_), None) => Flat::Nothing, // failed to load: background only
+                (Content::Video(p), _) => match self.videos.frame(p) {
+                    Some(f) => Flat::Video(f),
+                    None if self.videos.failed(p) => Flat::Nothing,
+                    None => continue, // drawn when the first frame is decoded
+                },
+                (Content::Image(_) | Content::WindowsWallpaper, _) => match image_path(&o.wallpaper, &self.windows_wallpaper) {
                     Some(p) => match self.images.state(p) {
-                        ImageState::Loading => continue, // draw once it arrives, no flash of background
-                        state => Some(state),
+                        ImageState::Loading => continue,
+                        state => Flat::Image(state),
                     },
-                    None => None,
+                    None => Flat::Nothing,
                 },
             };
             let Some(surface) = &mut o.surface else { continue };
@@ -508,12 +575,16 @@ impl Engine {
                 }
                 Err(_) => continue,
             };
+            let output_size = surface.size();
+            let (target, to_output) = fit_target(o);
             let snapshot = match scene {
                 Some(rt) => {
-                    let mut view = scene_view(&rt.loaded.scene, surface.size(), &o.wallpaper);
+                    let mut view = scene_view(&rt.loaded.scene, target, &o.wallpaper);
+                    view.canvas_to_output = view.canvas_to_output.then(&to_output);
+                    view.size = output_size;
                     view.cache = Some(CacheScope { scope: o.cache_scope, epoch: self.cache_epoch });
                     let t = now.saturating_duration_since(rt.start).as_secs_f64();
-                    let resources = HostResources { scene: &rt.loaded.scene, images: &self.images };
+                    let resources = HostResources { scene: &rt.loaded.scene, images: &self.images, videos: &self.videos, now };
                     let ev = evaluate(&rt.loaded.scene, t, &view, &resources);
                     o.next_due = match ev.next_change {
                         NextChange::Never => None,
@@ -522,7 +593,18 @@ impl Engine {
                     };
                     ev.snapshot
                 }
-                None => snapshot(surface.size(), &o.wallpaper, image),
+                None => {
+                    let (image, next) = match flat {
+                        Flat::Image(state) => (Some(state), None),
+                        Flat::Video(f) => (
+                            Some(ImageState::Ready { key: f.key, size: f.size }),
+                            o.wallpaper.video().and_then(|p| self.videos.next_frame_at(p)),
+                        ),
+                        Flat::Nothing => (None, None),
+                    };
+                    o.next_due = next;
+                    placed(snapshot(target, &o.wallpaper, image), &to_output, output_size)
+                }
             };
             commands.push(r.compositor.encode(&r.gpu.device, &r.gpu.queue, &r.textures, &snapshot, frame.view(), SURFACE_VIEW_FORMAT));
             frames.push(frame);
@@ -543,11 +625,12 @@ impl Engine {
         }
     }
 
-    fn rebuild_renderer(&mut self) -> anyhow::Result<()> {
-        tracing::warn!("rebuilding the renderer after device loss");
+    fn rebuild_renderer(&mut self, why: &str) -> anyhow::Result<()> {
+        tracing::warn!("rebuilding the renderer {why}");
         for o in &mut self.outputs {
             o.surface = None;
         }
+        self.videos.clear();
         self.renderer = None;
         self.images = ImageSet::default();
         self.cache_epoch += 1;
@@ -574,12 +657,55 @@ fn create_surface(gpu: &Gpu, window: &OutputWindow, size: walrus_core::SizeU) ->
     }
 }
 
+/// What a plain (non-scene) wallpaper draws.
+#[derive(Clone, Copy, Debug)]
+enum Flat {
+    Image(ImageState),
+    Video(VideoFrame),
+    Nothing,
+}
+
+/// The image a plain image wallpaper shows.
 fn image_path<'a>(w: &'a Wallpaper, windows_wallpaper: &'a Option<PathBuf>) -> Option<&'a Path> {
-    w.image.as_deref().or(windows_wallpaper.as_deref())
+    match &w.content {
+        Content::Image(p) => Some(p),
+        Content::WindowsWallpaper => windows_wallpaper.as_deref(),
+        Content::Scene(_) | Content::Video(_) => None,
+    }
+}
+
+/// Every video an output shows: its own, or those in its scene.
+fn videos_of<'a>(scenes: &'a HashMap<PathBuf, Option<SceneRuntime>>, w: &'a Wallpaper) -> Vec<&'a Path> {
+    match (w.video(), scene_of(scenes, w)) {
+        (Some(p), _) => vec![p],
+        (None, Some(scene)) => scene.assets.iter().filter(|a| a.kind == AssetKind::Video).map(|a| Path::new(&a.path)).collect(),
+        (None, None) => Vec::new(),
+    }
+}
+
+/// The size content is fitted to, and how that target maps onto the
+/// output: the output itself, or for a spanned group the whole span.
+fn fit_target(o: &Output) -> (SizeU, Affine2) {
+    let size = o.monitor.desktop_rect.size();
+    match &o.wallpaper.span {
+        Some(span) => (span.span_size(), span.span_to_output(size)),
+        None => (size, Affine2::IDENTITY),
+    }
+}
+
+/// `snapshot`, drawn for its fitting target, moved onto an output.
+fn placed(mut snapshot: FrameSnapshot, to_output: &Affine2, output: SizeU) -> FrameSnapshot {
+    for item in &mut snapshot.items {
+        if let DrawItem::Quad(q) = item {
+            q.transform = q.transform.then(to_output);
+        }
+    }
+    snapshot.size = output;
+    snapshot
 }
 
 fn scene_runtime<'a>(scenes: &'a HashMap<PathBuf, Option<SceneRuntime>>, w: &Wallpaper) -> Option<&'a SceneRuntime> {
-    scenes.get(w.scene.as_deref()?)?.as_ref()
+    scenes.get(w.scene()?)?.as_ref()
 }
 
 fn scene_of<'a>(scenes: &'a HashMap<PathBuf, Option<SceneRuntime>>, w: &Wallpaper) -> Option<&'a CompiledScene> {
@@ -593,7 +719,7 @@ fn scene_view(scene: &CompiledScene, size: SizeU, w: &Wallpaper) -> View {
 
 /// The image file an asset loads, and how.
 fn asset_ref(a: &walrus_scene::compiled::CompiledAsset) -> ImageRef {
-    (PathBuf::from(&a.path), if a.animated { ImageKind::Animated } else { ImageKind::Still })
+    (PathBuf::from(&a.path), if a.kind == AssetKind::AnimatedImage { ImageKind::Animated } else { ImageKind::Still })
 }
 
 /// Time between frames of continuous animation on `monitor`.
@@ -602,10 +728,12 @@ fn frame_interval(monitor: &MonitorInfo) -> Duration {
     Duration::from_secs_f64(1.0 / hz.min(MAX_FPS))
 }
 
-/// Gives scene evaluation the textures the image set holds.
+/// Gives scene evaluation the textures the image and video sets hold.
 struct HostResources<'a> {
     scene: &'a CompiledScene,
     images: &'a ImageSet,
+    videos: &'a VideoSet,
+    now: Instant,
 }
 
 impl Resources for HostResources<'_> {
@@ -619,6 +747,17 @@ impl Resources for HostResources<'_> {
         let a = self.scene.assets.get(asset as usize)?;
         let (key, size, next) = self.images.frame(Path::new(&a.path), time)?;
         Some((Texture { key, source_size: size.as_vec2() }, next))
+    }
+
+    fn video_frame(&self, asset: u32, time: f64) -> Option<(Texture, NextChange)> {
+        let path = Path::new(&self.scene.assets.get(asset as usize)?.path);
+        let frame = self.videos.frame(path)?;
+        // Frames not decoded yet wake the engine when they are.
+        let next = self
+            .videos
+            .next_frame_at(path)
+            .map_or(NextChange::Never, |at| NextChange::At(time + at.saturating_duration_since(self.now).as_secs_f64()));
+        Some((Texture { key: frame.key, source_size: frame.size.as_vec2() }, next))
     }
 }
 
@@ -668,7 +807,7 @@ mod tests {
     use walrus_render::TextureKey;
 
     fn wallpaper(fit: FitMode) -> Wallpaper {
-        Wallpaper { image: None, scene: None, fit, focal: FocalPoint::CENTER, scale: 1.0, background: Color::WHITE }
+        Wallpaper { fit, focal: FocalPoint::CENTER, scale: 1.0, background: Color::WHITE, ..Default::default() }
     }
 
     #[test]

@@ -10,19 +10,19 @@
 //! Content is fitted to a *target*: the output itself, or for a spanned
 //! group the whole span, of which each output then draws its own part.
 
-use crate::config::{Config, Content, DEFAULT_FILE, Wallpaper};
 use crate::images::{ImageKind, ImageLoader, ImageRef, ImageSet, ImageState, Need};
 use crate::scenes::{self, LoadedScene};
 use crate::text::{TextNeeds, TextSystem};
 use crate::videos::{VideoFrame, VideoSet};
 use anyhow::Context;
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, Sender};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use walrus_config::{Config, Content, DEFAULT_FILE, Wallpaper, profiles};
 use walrus_core::{Affine2, FitMode, MonitorInfo, NextChange, RectF, SizeU, fit_source};
 use walrus_platform::wait::Waiter;
 use walrus_platform::{
@@ -37,10 +37,6 @@ use walrus_scene::compiled::AssetKind;
 use walrus_scene::eval::{CacheScope, Resources, Texture, View, evaluate};
 use walrus_text::{TextLayout, TextStyle};
 use walrus_widgets::{Providers, SceneInputs, SourceId};
-
-/// Highest frame rate for continuously animating content (the Balanced
-/// performance profile). Lower on monitors with a lower refresh rate.
-const MAX_FPS: f64 = 60.0;
 
 /// Where the host keeps its files.
 #[derive(Clone, Debug)]
@@ -97,6 +93,9 @@ struct Output {
     window: Option<OutputWindow>,
     surface: Option<OutputSurface>,
     occlusion: Occlusion,
+    /// What covers the monitor, as the platform reports it; `occlusion` is
+    /// what the settings make of it.
+    raw_occlusion: Occlusion,
     /// Needs drawing (new window, new size, new image, ...).
     dirty: bool,
     /// When animated content needs the next frame.
@@ -137,6 +136,8 @@ pub struct Engine {
     paths: Paths,
     options: Options,
     config: Config,
+    /// The profile the settings come from, while one is in use.
+    profile: Option<String>,
     /// The image Windows uses, shown where the config names none.
     windows_wallpaper: Option<PathBuf>,
     outputs: Vec<Output>,
@@ -152,8 +153,16 @@ pub struct Engine {
     /// Set when the monitors now hang off another GPU (e.g. a docked laptop).
     change_gpu: bool,
     user_paused: bool,
+    on_battery: bool,
+    battery_saver: bool,
     display_off: bool,
     session_inactive: bool,
+    /// Requests from the studio, answered on this thread.
+    requests: Receiver<(walrus_ipc::Request, Sender<walrus_ipc::Response>)>,
+    /// Keeps the pipe open; dropped with the engine.
+    _ipc: Option<walrus_ipc::Server>,
+    /// Why the last reload failed, until one succeeds.
+    config_error: Option<String>,
     quit: bool,
 }
 
@@ -165,14 +174,33 @@ impl Engine {
         let renderer = Renderer::new(&device_lost, waiter.waker())?;
         let loader = ImageLoader::new(waiter.waker()).context("could not start the image thread")?;
         let wake = waiter.waker();
-        let providers = Providers::new(Arc::new({
-            let wake = waiter.waker();
-            move || wake.wake()
-        }), paths.scene_cache.parent().map(|p| p.join("weather")));
+        let providers = Providers::new(
+            Arc::new({
+                let wake = waiter.waker();
+                move || wake.wake()
+            }),
+            paths.scene_cache.parent().map(|p| p.join("weather")),
+        );
         // Visibility tracking stays off: static wallpapers do not need it and
         // it costs wakeups while the user works. Animated content turns it on.
         let platform_options = PlatformOptions { tray: true, notify: Some(Box::new(move || wake.wake())), track_visibility: false };
         let (platform, events) = Platform::start(platform_options).context("could not start the platform thread")?;
+        let (request_tx, requests) = crossbeam_channel::unbounded();
+        let ipc = {
+            let wake = waiter.waker();
+            walrus_ipc::Server::start(move |request| {
+                let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+                if request_tx.send((request, reply_tx)).is_err() {
+                    return walrus_ipc::Response::Error("the host is shutting down".into());
+                }
+                wake.wake();
+                reply_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|_| walrus_ipc::Response::Error("the host did not answer in time".into()))
+            })
+            .map_err(|e| tracing::warn!("the studio cannot connect to this host: {e}"))
+            .ok()
+        };
         Ok(Self {
             platform: Some(platform),
             events,
@@ -188,6 +216,7 @@ impl Engine {
             paths,
             options,
             config,
+            profile: None,
             windows_wallpaper: shell::current_wallpaper(),
             outputs: Vec::new(),
             monitors: Vec::new(),
@@ -197,8 +226,13 @@ impl Engine {
             tracking_visibility: false,
             change_gpu: false,
             user_paused: false,
+            on_battery: false,
+            battery_saver: false,
             display_off: false,
             session_inactive: false,
+            requests,
+            _ipc: ipc,
+            config_error: None,
             quit: false,
         })
     }
@@ -225,6 +259,9 @@ impl Engine {
                 self.invalidate_all();
             }
             self.apply_samples();
+            while let Ok((request, reply)) = self.requests.try_recv() {
+                let _ = reply.send(self.answer(request));
+            }
             if self.quit {
                 break;
             }
@@ -266,9 +303,25 @@ impl Engine {
         self.outputs.iter_mut().for_each(|o| o.dirty = true);
     }
 
+    /// Redraws what animated or read live values while it was held back.
+    fn catch_up(&mut self) {
+        let scenes = &self.scenes;
+        self.outputs.iter_mut().filter(|o| o.next_due.is_some() || reads_live_values(scenes, &o.wallpaper)).for_each(|o| o.dirty = true);
+    }
+
     /// Whether animated content may advance at all.
     fn animation_allowed(&self) -> bool {
-        !(self.user_paused || self.display_off || self.session_inactive)
+        let b = &self.config.behavior;
+        !(self.user_paused
+            || self.display_off
+            || self.session_inactive
+            || (b.pause_on_battery && self.on_battery)
+            || (b.pause_on_battery_saver && self.battery_saver))
+    }
+
+    /// What covers a monitor, given what the platform reports and the settings.
+    fn effective_occlusion(&self, reported: Occlusion) -> Occlusion {
+        if self.options.ignore_occlusion || !self.config.behavior.pause_when_covered { Occlusion::Visible } else { reported }
     }
 
     /// The earliest time a visible output needs a frame, if any.
@@ -348,9 +401,10 @@ impl Engine {
             }
             PlatformEvent::DesktopUnavailable(reason) => tracing::warn!("desktop not available yet: {reason}"),
             PlatformEvent::Visibility(states) => {
-                for (id, occlusion) in states {
-                    let occlusion = if self.options.ignore_occlusion { Occlusion::Visible } else { occlusion };
+                for (id, reported) in states {
+                    let occlusion = self.effective_occlusion(reported);
                     if let Some(o) = self.outputs.iter_mut().find(|o| o.monitor.id == id) {
+                        o.raw_occlusion = reported;
                         if o.occlusion != occlusion {
                             tracing::debug!("{}: {occlusion:?}", o.monitor.name);
                             // Uncovered: animated content has not been drawn
@@ -365,11 +419,17 @@ impl Engine {
             }
             PlatformEvent::Power(p) => {
                 tracing::debug!("power event: {p:?}");
+                let was_allowed = self.animation_allowed();
                 match p {
-                PowerEvent::DisplayOff => self.display_off = true,
-                PowerEvent::DisplayOn | PowerEvent::DisplayDimmed => self.display_off = false,
-                PowerEvent::Resumed => self.invalidate_all(),
-                PowerEvent::Suspending | PowerEvent::OnBattery(_) | PowerEvent::BatterySaver(_) => {}
+                    PowerEvent::DisplayOff => self.display_off = true,
+                    PowerEvent::DisplayOn | PowerEvent::DisplayDimmed => self.display_off = false,
+                    PowerEvent::Resumed => self.invalidate_all(),
+                    PowerEvent::OnBattery(b) => self.on_battery = b,
+                    PowerEvent::BatterySaver(b) => self.battery_saver = b,
+                    PowerEvent::Suspending => {}
+                }
+                if !was_allowed && self.animation_allowed() {
+                    self.catch_up();
                 }
             }
             PlatformEvent::Session(s) => {
@@ -381,19 +441,10 @@ impl Engine {
                 }
             }
             PlatformEvent::Tray(action) => match action {
-                TrayAction::TogglePause => {
-                    self.user_paused = !self.user_paused;
-                    tracing::info!("{}", if self.user_paused { "paused" } else { "resumed" });
-                    let _ = self.platform().send(PlatformCommand::SetPaused(self.user_paused));
-                    if !self.user_paused {
-                        let scenes = &self.scenes;
-                        self.outputs
-                            .iter_mut()
-                            .filter(|o| o.next_due.is_some() || reads_live_values(scenes, &o.wallpaper))
-                            .for_each(|o| o.dirty = true);
-                    }
+                TrayAction::TogglePause => self.toggle_pause(),
+                TrayAction::Reload => {
+                    let _ = self.reload_config();
                 }
-                TrayAction::Reload => self.reload_config(),
                 TrayAction::OpenConfigFolder => {
                     if let Err(e) = shell::open(self.paths.config_dir()) {
                         tracing::error!("could not open {}: {e}", self.paths.config_dir().display());
@@ -437,6 +488,7 @@ impl Engine {
                         window: None,
                         surface: None,
                         occlusion: Occlusion::Visible,
+                        raw_occlusion: Occlusion::Visible,
                         dirty: true,
                         next_due: None,
                         cache_scope: self.next_cache_scope,
@@ -445,6 +497,7 @@ impl Engine {
             }
         }
         self.monitors = list;
+        self.select_config();
         // Monitors may now hang off another GPU (docking a laptop, a new cable).
         if let Some(r) = &self.renderer
             && let (Some(current), Some(best)) = (r.gpu.adapter_id, walrus_render::display_adapter())
@@ -485,15 +538,115 @@ impl Engine {
         }
     }
 
-    fn reload_config(&mut self) {
-        match Config::load(&self.paths.config_file) {
-            Ok(c) => {
+    /// The settings that apply to the monitors connected now: those of the
+    /// profile made for exactly them, or else the settings file.
+    fn load_config(&self) -> Result<(Config, Option<String>), walrus_config::ConfigError> {
+        let all = profiles::list(&profiles::dir_of(&self.paths.config_file));
+        if let Some(p) = profiles::matching(&all, &self.monitors) {
+            return Ok((p.config.clone(), Some(p.name.clone())));
+        }
+        Config::load(&self.paths.config_file).map(|c| (c, None))
+    }
+
+    /// Switches profile when the connected monitors call for another one.
+    /// Returns whether the settings changed.
+    fn select_config(&mut self) -> bool {
+        match self.load_config() {
+            Ok((config, profile)) if config != self.config || profile != self.profile => {
+                match &profile {
+                    Some(p) => tracing::info!("using profile {p:?} for the connected monitors"),
+                    None => tracing::info!("using the settings file"),
+                }
+                self.config = config;
+                self.profile = profile;
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                tracing::error!("{e}; keeping the previous configuration");
+                false
+            }
+        }
+    }
+
+    /// What the studio asks for.
+    fn answer(&mut self, request: walrus_ipc::Request) -> walrus_ipc::Response {
+        use walrus_ipc::{Request, Response};
+        match request {
+            Request::Status => Response::Status(Box::new(self.status())),
+            Request::Reload => match self.reload_config() {
+                Ok(()) => Response::Done,
+                Err(message) => Response::Error(message),
+            },
+            Request::SetPaused(paused) => {
+                if self.user_paused != paused {
+                    self.toggle_pause();
+                }
+                Response::Done
+            }
+            Request::Quit => {
+                self.quit = true;
+                Response::Done
+            }
+        }
+    }
+
+    fn status(&self) -> walrus_ipc::Status {
+        let held_back = if self.display_off {
+            Some("the displays are off")
+        } else if self.session_inactive {
+            Some("the session is locked or switched away")
+        } else if self.config.behavior.pause_on_battery && self.on_battery {
+            Some("the PC runs on battery")
+        } else if self.config.behavior.pause_on_battery_saver && self.battery_saver {
+            Some("battery saver is on")
+        } else {
+            None
+        };
+        walrus_ipc::Status {
+            host_version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid: std::process::id(),
+            config_file: self.paths.config_file.clone(),
+            profile: self.profile.clone(),
+            config_error: self.config_error.clone(),
+            paused: self.user_paused,
+            held_back: held_back.map(str::to_owned),
+            monitors: self
+                .outputs
+                .iter()
+                .map(|o| walrus_ipc::MonitorStatus {
+                    monitor: o.monitor.clone(),
+                    showing: o.wallpaper.content.describe(),
+                    group: self.config.entry_of(&o.monitor).and_then(|e| e.group.clone()),
+                    covered: o.raw_occlusion != Occlusion::Visible,
+                    animated: o.next_due.is_some() || reads_live_values(&self.scenes, &o.wallpaper),
+                })
+                .collect(),
+            private_bytes: walrus_platform::sysinfo::process_private_bytes().unwrap_or(0),
+        }
+    }
+
+    fn toggle_pause(&mut self) {
+        self.user_paused = !self.user_paused;
+        tracing::info!("{}", if self.user_paused { "paused" } else { "resumed" });
+        let _ = self.platform().send(PlatformCommand::SetPaused(self.user_paused));
+        if !self.user_paused {
+            self.catch_up();
+        }
+    }
+
+    fn reload_config(&mut self) -> Result<(), String> {
+        match self.load_config() {
+            Ok((c, profile)) => {
                 tracing::info!("configuration reloaded");
                 self.config = c;
+                self.profile = profile;
+                self.config_error = None;
             }
             Err(e) => {
                 tracing::error!("{e}; keeping the previous configuration");
-                return;
+                self.config_error = Some(e.to_string());
+                return Err(format!("{e}; the host keeps the previous settings"));
             }
         }
         self.windows_wallpaper = shell::current_wallpaper();
@@ -504,11 +657,21 @@ impl Engine {
         });
         self.apply_config();
         self.invalidate_all();
+        Ok(())
     }
 
     /// Resolves each output's wallpaper, loads the scenes and images they
     /// need, and turns window tracking on while anything animates.
     fn apply_config(&mut self) {
+        // Settings may change what counts as covered.
+        let covered_pauses = !self.options.ignore_occlusion && self.config.behavior.pause_when_covered;
+        for o in &mut self.outputs {
+            let effective = if covered_pauses { o.raw_occlusion } else { Occlusion::Visible };
+            if effective != o.occlusion {
+                o.occlusion = effective;
+                o.dirty |= effective == Occlusion::Visible;
+            }
+        }
         let monitors: Vec<MonitorInfo> = self.outputs.iter().map(|o| o.monitor.clone()).collect();
         for (o, w) in self.outputs.iter_mut().zip(self.config.resolve(&monitors)) {
             if o.wallpaper != w {
@@ -595,6 +758,7 @@ impl Engine {
         if self.display_off || self.session_inactive {
             return;
         }
+        let max_fps = self.config.behavior.max_fps;
         let Some(r) = &mut self.renderer else { return };
         if !self.outputs.iter().any(|o| o.dirty) {
             return;
@@ -678,7 +842,7 @@ impl Engine {
                     o.next_due = match ev.next_change {
                         NextChange::Never => None,
                         NextChange::At(t) => Some(rt.start + Duration::from_secs_f64(t.max(0.0))),
-                        NextChange::Continuous => Some(now + frame_interval(&o.monitor)),
+                        NextChange::Continuous => Some(now + frame_interval(&o.monitor, max_fps)),
                     };
                     ev.snapshot
                 }
@@ -829,9 +993,10 @@ fn asset_ref(a: &walrus_scene::compiled::CompiledAsset) -> ImageRef {
 }
 
 /// Time between frames of continuous animation on `monitor`.
-fn frame_interval(monitor: &MonitorInfo) -> Duration {
-    let hz = if monitor.refresh_hz.is_finite() && monitor.refresh_hz >= 1.0 { monitor.refresh_hz } else { MAX_FPS };
-    Duration::from_secs_f64(1.0 / hz.min(MAX_FPS))
+fn frame_interval(monitor: &MonitorInfo, max_fps: u32) -> Duration {
+    let max = f64::from(max_fps);
+    let hz = if monitor.refresh_hz.is_finite() && monitor.refresh_hz >= 1.0 { monitor.refresh_hz } else { max };
+    Duration::from_secs_f64(1.0 / hz.min(max))
 }
 
 /// Gives scene evaluation the textures the image and video sets hold.

@@ -1,4 +1,5 @@
-//! The host's settings file (`%APPDATA%\Walrus\settings.toml`).
+//! The settings file (`%APPDATA%\Walrus\settings.toml`), shared by the host
+//! (which reads it) and the studio (which edits it).
 //!
 //! Which image, video or scene each monitor shows and how it is fitted.
 //! Monitors are matched by identity (see [`walrus_core::MonitorId`]), so an
@@ -7,6 +8,9 @@
 //!
 //! Monitors can be put in a `[[group]]`: a spanned group shows one wallpaper
 //! across all its monitors, a mirrored group shows the same wallpaper on each.
+
+pub mod edit;
+pub mod profiles;
 
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
@@ -28,7 +32,7 @@ pub enum ConfigError {
 }
 
 /// The whole file.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "format_version")]
@@ -42,10 +46,74 @@ pub struct Config {
     /// Per-monitor overrides.
     #[serde(default, rename = "monitor", skip_serializing_if = "Vec::is_empty")]
     pub monitors: Vec<MonitorEntry>,
+    /// When animation pauses and how fast it may run.
+    #[serde(default, skip_serializing_if = "Behavior::is_default")]
+    pub behavior: Behavior,
+    /// Set in files kept in the profiles folder: which monitors they are for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProfileInfo>,
+}
+
+/// When the host animates.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Behavior {
+    /// Pause animated wallpapers while the PC runs on battery.
+    pub pause_on_battery: bool,
+    /// Pause them while Windows' battery saver is on.
+    pub pause_on_battery_saver: bool,
+    /// Pause them while a window covers the wallpaper: a maximized or
+    /// full-screen app (a game, a video).
+    pub pause_when_covered: bool,
+    /// Most frames per second for continuous animation (monitors with a
+    /// lower refresh rate go lower still).
+    pub max_fps: u32,
+}
+
+/// Limits of [`Behavior::max_fps`].
+pub const FPS_RANGE: std::ops::RangeInclusive<u32> = 5..=240;
+
+impl Default for Behavior {
+    fn default() -> Self {
+        Self { pause_on_battery: false, pause_on_battery_saver: true, pause_when_covered: true, max_fps: 60 }
+    }
+}
+
+impl Behavior {
+    fn is_default(&self) -> bool {
+        *self == Behavior::default()
+    }
+}
+
+/// Which monitors a profile is for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileInfo {
+    /// Shown in the studio; the file name is the profile's identity.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// The monitors (as `MonitorId::short_key`, e.g. `IVM5641#4`) whose
+    /// exact connection switches the host to this profile. Without any, the
+    /// profile is only applied by hand.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub monitors: Vec<String>,
 }
 
 fn format_version() -> u32 {
     FORMAT_VERSION
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            format_version: FORMAT_VERSION,
+            wallpaper: WallpaperSpec::default(),
+            groups: Vec::new(),
+            monitors: Vec::new(),
+            behavior: Behavior::default(),
+            profile: None,
+        }
+    }
 }
 
 /// Wallpaper settings where every field may be left out (inherit).
@@ -92,7 +160,7 @@ impl WallpaperSpec {
         }
     }
 
-    fn has_content(&self) -> bool {
+    pub(crate) fn has_content(&self) -> bool {
         self.image.is_some() || self.scene.is_some() || self.video.is_some()
     }
 
@@ -190,7 +258,7 @@ impl MonitorEntry {
         }
     }
 
-    fn id(&self) -> MonitorId {
+    pub(crate) fn id(&self) -> MonitorId {
         MonitorId {
             manufacturer: self.manufacturer.clone(),
             product: self.product,
@@ -199,7 +267,7 @@ impl MonitorEntry {
         }
     }
 
-    fn spec(&self) -> WallpaperSpec {
+    pub fn spec(&self) -> WallpaperSpec {
         WallpaperSpec {
             image: self.image.clone(),
             scene: self.scene.clone(),
@@ -236,6 +304,19 @@ pub struct Wallpaper {
     pub span: Option<SpanPlacement>,
 }
 
+impl Content {
+    /// In words, for the studio and the log: "Scene aurora", "Image sky.jpg".
+    pub fn describe(&self) -> String {
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+        match self {
+            Content::WindowsWallpaper => "Windows wallpaper".into(),
+            Content::Image(p) => format!("Image {}", name(p)),
+            Content::Scene(p) => format!("Scene {}", name(p)),
+            Content::Video(p) => format!("Video {}", name(p)),
+        }
+    }
+}
+
 impl Wallpaper {
     pub fn scene(&self) -> Option<&Path> {
         if let Content::Scene(p) = &self.content { Some(p) } else { None }
@@ -253,16 +334,33 @@ impl Config {
         Self::parse(&text, path)
     }
 
+    /// Like [`load`](Self::load), but leaves relative paths as written, for
+    /// editing and saving back.
+    pub fn load_for_editing(path: &Path) -> Result<Config, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read { path: path.to_owned(), source })?;
+        Self::parse_with(&text, path, false)
+    }
+
     /// Parses `text`; `path` is used for messages and relative image paths.
     pub fn parse(text: &str, path: &Path) -> Result<Config, ConfigError> {
+        Self::parse_with(text, path, true)
+    }
+
+    fn parse_with(text: &str, path: &Path, absolute: bool) -> Result<Config, ConfigError> {
         let mut config: Config = toml::from_str(text).map_err(|e| ConfigError::Parse { path: path.to_owned(), message: e.to_string() })?;
+        if !FPS_RANGE.contains(&config.behavior.max_fps) {
+            return Err(ConfigError::Parse {
+                path: path.to_owned(),
+                message: format!("[behavior] max_fps must be between {} and {}", FPS_RANGE.start(), FPS_RANGE.end()),
+            });
+        }
         if config.format_version > FORMAT_VERSION {
             return Err(ConfigError::TooNew { path: path.to_owned(), found: config.format_version });
         }
         // Migrations from older versions go here; version 1 is the first.
         config.format_version = FORMAT_VERSION;
         config.validate(path)?;
-        if let Some(dir) = path.parent() {
+        if absolute && let Some(dir) = path.parent() {
             config.make_paths_absolute(dir);
         }
         Ok(config)
@@ -330,6 +428,14 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// A copy whose relative paths are made absolute against `dir`, for
+    /// showing what a file edited without resolving them stands for.
+    pub fn with_absolute_paths(&self, dir: &Path) -> Config {
+        let mut copy = self.clone();
+        copy.make_paths_absolute(dir);
+        copy
     }
 
     fn make_paths_absolute(&mut self, dir: &Path) {
@@ -419,6 +525,9 @@ fn resolved(spec: WallpaperSpec) -> Wallpaper {
     }
 }
 
+/// The settings file's name, in `%APPDATA%\Walrus`.
+pub const FILE_NAME: &str = "settings.toml";
+
 /// Written the first time Walrus starts, so the file documents itself.
 pub const DEFAULT_FILE: &str = r##"# Walrus settings. Changes apply when you pick "Reload configuration" in the
 # tray menu (or restart Walrus).
@@ -458,6 +567,17 @@ background = "#000000"   # shown around `contain` and `center`
 # For `layout = "physical"`, a monitor table may also set
 # position_mm = [600, 40]   # top-left corner, to account for bezels and height
 # size_mm = [597, 336]      # if the monitor reports a wrong size
+#
+# When animated wallpapers pause, and how fast they may run:
+#
+# [behavior]
+# pause_on_battery = false        # pause while the PC runs on battery
+# pause_on_battery_saver = true   # pause while Windows' battery saver is on
+# pause_when_covered = true       # pause while a window covers the wallpaper
+# max_fps = 60                    # 5 to 240
+#
+# Other settings files in the `profiles` folder next to this one take over
+# while exactly the monitors they name are connected (see Walrus Studio).
 "##;
 
 #[cfg(test)]

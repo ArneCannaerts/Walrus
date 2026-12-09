@@ -18,6 +18,7 @@ pub mod desktop;
 pub mod http;
 pub mod locale;
 pub mod monitors;
+pub mod pipe;
 mod service;
 pub mod shell;
 pub mod sysinfo;

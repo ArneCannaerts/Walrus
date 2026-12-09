@@ -9,8 +9,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(windows)]
-mod config;
-#[cfg(windows)]
 mod engine;
 #[cfg(windows)]
 mod images;
@@ -127,8 +125,8 @@ fn run(options: Options) -> anyhow::Result<()> {
 #[cfg(windows)]
 fn list_monitors() -> anyhow::Result<()> {
     let monitors = walrus_platform::monitors::enumerate_monitors()?;
-    let entries = monitors.iter().map(config::MonitorEntry::for_monitor).collect();
-    let file = config::Config { monitors: entries, ..Default::default() };
+    let entries = monitors.iter().map(walrus_config::MonitorEntry::for_monitor).collect();
+    let file = walrus_config::Config { monitors: entries, ..Default::default() };
     let mut text = toml::to_string(&file)?;
     // Only the monitor tables are useful to paste.
     if let Some(i) = text.find("[[monitor]]") {

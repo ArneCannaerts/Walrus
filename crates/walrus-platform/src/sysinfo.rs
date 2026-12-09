@@ -54,6 +54,17 @@ pub fn memory() -> Option<Memory> {
     Some(Memory { total: status.ullTotalPhys, available: status.ullAvailPhys })
 }
 
+/// Private bytes of this process (what it has committed for itself, without
+/// shared libraries): the figure the memory budget is about.
+pub fn process_private_bytes() -> Option<u64> {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    // SAFETY: the structure is the one the call fills in, with its size set.
+    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), counters.cb) }.ok()?;
+    Some(counters.PrivateUsage as u64)
+}
+
 /// Bytes received and sent since boot, summed over the physical adapters
 /// that are connected (virtual adapters, VPNs and loopback would count the
 /// same traffic twice).

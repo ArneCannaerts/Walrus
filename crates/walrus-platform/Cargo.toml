@@ -39,6 +39,12 @@ features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Globalization",
     "Win32_Networking_WinHttp",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_IO",
 ]
 
 [lints]

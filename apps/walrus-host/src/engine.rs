@@ -641,6 +641,10 @@ impl Engine {
             return;
         }
         present_frames(&r.gpu, commands, frames);
+        if r.gpu.presentation_lost() {
+            self.device_lost.store(true, Ordering::SeqCst);
+            self.waiter.waker().wake();
+        }
         // Nothing will be drawn until something changes: free the layers
         // groups and masks used instead of keeping them for the next frame.
         if self.outputs.iter().all(|o| o.next_due.is_none()) {

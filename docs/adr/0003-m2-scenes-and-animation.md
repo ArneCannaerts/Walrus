@@ -114,6 +114,9 @@ scene.
 
 ## Known issue: AMD driver thread spins after the animation pauses
 
+Resolved by ADR 0007 (present through Direct3D 11). Anti-Lag was not the
+cause; the trigger is any D3D12 program that draws.
+
 On the development machine, a thread inside AMD's D3D12 driver
 (`amdxc64.dll`, start offset `0x14b2f0`) takes a whole CPU core whenever the
 host has presented at least three frames and then pauses for longer than about

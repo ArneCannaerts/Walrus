@@ -13,6 +13,10 @@ mod gpu;
 #[cfg(windows)]
 pub mod interop;
 pub mod offscreen;
+#[cfg(windows)]
+mod surface;
+#[cfg(not(windows))]
+#[path = "surface_portable.rs"]
 mod surface;
 mod textures;
 pub mod video;

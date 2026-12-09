@@ -12,6 +12,8 @@ pub enum GpuError {
     Surface(#[from] wgpu::CreateSurfaceError),
     #[error("surface is not supported by the adapter")]
     SurfaceUnsupported,
+    #[error("could not set up presentation: {0}")]
+    Present(String),
 }
 
 /// Identifies a GPU adapter (its LUID) until the next restart of Windows.
@@ -28,6 +30,10 @@ pub struct Gpu {
     pub info: Arc<wgpu::AdapterInfo>,
     /// The adapter the device runs on (`None` off Windows).
     pub adapter_id: Option<AdapterId>,
+    /// The Direct3D 11 device output windows present through, created with
+    /// the first output (offscreen use never needs it).
+    #[cfg(windows)]
+    presenter: Arc<std::sync::OnceLock<Arc<crate::surface::Presenter>>>,
 }
 
 impl Gpu {
@@ -88,7 +94,35 @@ impl Gpu {
         }))?;
         device.on_uncaptured_error(Arc::new(|e| tracing::error!("wgpu: {e}")));
         let adapter_id = adapter_id(&adapter);
-        Ok(Self { instance, adapter, device, queue, info: Arc::new(info), adapter_id })
+        Ok(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            info: Arc::new(info),
+            adapter_id,
+            #[cfg(windows)]
+            presenter: Default::default(),
+        })
+    }
+
+    /// The presenter, created on first use.
+    #[cfg(windows)]
+    pub(crate) fn presenter(&self) -> Result<Arc<crate::surface::Presenter>, GpuError> {
+        if let Some(p) = self.presenter.get() {
+            return Ok(p.clone());
+        }
+        let p = Arc::new(crate::surface::Presenter::new(self)?);
+        Ok(self.presenter.get_or_init(|| p).clone())
+    }
+
+    /// Whether presenting lost its device, so the whole renderer (this GPU
+    /// included) must be rebuilt.
+    pub fn presentation_lost(&self) -> bool {
+        #[cfg(windows)]
+        return self.presenter.get().is_some_and(|p| p.is_lost());
+        #[cfg(not(windows))]
+        false
     }
 }
 

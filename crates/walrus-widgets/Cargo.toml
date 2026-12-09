@@ -1,0 +1,24 @@
+[package]
+name = "walrus-widgets"
+description = "Turns the world (time, CPU, weather) into values for scene bindings, and builds widget designs such as clocks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+walrus-core.workspace = true
+walrus-scene.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }
+
+[target.'cfg(windows)'.dependencies]
+walrus-platform.workspace = true
+
+[lints]
+workspace = true

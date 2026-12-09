@@ -11,6 +11,8 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use walrus_platform::wait::Wake;
 use walrus_render::TextEngine;
@@ -22,9 +24,24 @@ enum State {
     #[default]
     Off,
     /// Finding fonts; the thread wakes the engine loop when done.
-    Loading(JoinHandle<TextEngine>),
+    Loading { handle: JoinHandle<TextEngine>, done: Arc<AtomicBool> },
     /// Boxed: the engine is large and the other states are small.
     Ready(Box<RefCell<TextEngine>>),
+}
+
+/// Marks the font thread done and wakes the loop, also when the thread
+/// panics. The mark comes first: a wake-up that finds the thread "not
+/// finished" yet would be lost, and the scene would wait for ever.
+struct Finished {
+    done: Arc<AtomicBool>,
+    wake: Wake,
+}
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        self.wake.wake();
+    }
 }
 
 /// A family, weight and italic flag a scene's text uses.
@@ -86,13 +103,15 @@ impl TextSystem {
         match &mut self.state {
             State::Off => {
                 let on_thread = needs.clone();
+                let done = Arc::new(AtomicBool::new(false));
+                let finished = Finished { done: done.clone(), wake: wake.clone() };
                 match std::thread::Builder::new().name("walrus-fonts".into()).spawn(move || {
+                    let _finished = finished;
                     let mut engine = TextEngine::with_system_fonts();
                     on_thread.prepare(&mut engine);
-                    wake.wake();
                     engine
                 }) {
-                    Ok(handle) => self.state = State::Loading(handle),
+                    Ok(handle) => self.state = State::Loading { handle, done },
                     Err(e) => {
                         // Without a thread, find the fonts here: slower to start, but text still works.
                         tracing::warn!("text: could not start the font thread ({e}); loading fonts now");
@@ -103,7 +122,7 @@ impl TextSystem {
                 }
             }
             // What changed meanwhile is added when the thread is done.
-            State::Loading(_) => {}
+            State::Loading { .. } => {}
             // Loaded fonts and ranked styles are kept, so this only adds new ones.
             State::Ready(engine) => needs.prepare(engine.get_mut()),
         }
@@ -113,10 +132,11 @@ impl TextSystem {
     /// Takes the engine once its thread is done. Returns `true` when it
     /// just became ready (scenes waiting for it can now be drawn).
     pub fn poll(&mut self) -> bool {
-        if !matches!(&self.state, State::Loading(h) if h.is_finished()) {
+        if !matches!(&self.state, State::Loading { done, .. } if done.load(Ordering::SeqCst)) {
             return false;
         }
-        let State::Loading(handle) = std::mem::take(&mut self.state) else { unreachable!() };
+        // The thread has marked itself done and is about to return.
+        let State::Loading { handle, .. } = std::mem::take(&mut self.state) else { unreachable!() };
         match handle.join() {
             Ok(mut engine) => {
                 // Cheap for what the thread already did; adds later changes.
@@ -143,7 +163,7 @@ impl TextSystem {
 
     /// Whether scenes with text should wait: the engine is being started.
     pub fn is_loading(&self) -> bool {
-        matches!(self.state, State::Loading(_))
+        matches!(self.state, State::Loading { .. })
     }
 }
 

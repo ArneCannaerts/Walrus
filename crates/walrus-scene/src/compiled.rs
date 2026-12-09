@@ -11,8 +11,9 @@
 //! mismatch simply means "compile again".
 
 use crate::SceneError;
-use crate::document::{Content, GradientKind, Mask, MaskSource, Node, NodeId, SceneDocument, TextAlign, Transform};
-use crate::snapshot::{BlendMode, MaskChannel, MaskMode, MaskShape};
+use crate::bind::{Field, Format, Mapping, Part, Provider, Reference, SourceDecl, Target, Template, Units};
+use crate::document::{Content, Mask, MaskSource, Node, NodeId, SceneDocument, TextAlign, Transform};
+use crate::snapshot::{BlendMode, GradientKind, MaskChannel, MaskMode, MaskShape};
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -20,7 +21,7 @@ use std::path::Path;
 use walrus_core::{Animatable, Color, RectF};
 
 /// Bump whenever the compiled types change shape.
-pub const CACHE_VERSION: u32 = 4;
+pub const CACHE_VERSION: u32 = 5;
 const MAGIC: [u8; 4] = *b"WLSC";
 const HEADER_LEN: usize = 16;
 
@@ -29,9 +30,100 @@ pub struct CompiledScene {
     pub canvas: Vec2,
     pub background: Color,
     pub assets: Vec<CompiledAsset>,
+    /// The sources the visible nodes read.
+    pub sources: Vec<CompiledSource>,
+    /// Every value the visible nodes read, once each.
+    pub inputs: Vec<CompiledInput>,
     /// Pre-order: a node is followed by its whole subtree. Top-level nodes are
     /// found by starting at 0 and jumping to each node's `end`.
     pub nodes: Vec<CompiledNode>,
+}
+
+/// A [`SourceDecl`] in the binary cache, which (unlike JSON) cannot leave
+/// fields out.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompiledSource {
+    pub name: String,
+    pub provider: Provider,
+    pub zone: Option<String>,
+    pub locale: Option<String>,
+    pub interval: Option<f32>,
+    pub city: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub units: Option<Units>,
+}
+
+impl From<SourceDecl> for CompiledSource {
+    fn from(s: SourceDecl) -> Self {
+        CompiledSource {
+            name: s.name,
+            provider: s.provider,
+            zone: s.zone,
+            locale: s.locale,
+            interval: s.interval,
+            city: s.city,
+            latitude: s.latitude,
+            longitude: s.longitude,
+            units: s.units,
+        }
+    }
+}
+
+impl CompiledSource {
+    pub fn decl(&self) -> SourceDecl {
+        SourceDecl {
+            name: self.name.clone(),
+            provider: self.provider,
+            zone: self.zone.clone(),
+            locale: self.locale.clone(),
+            interval: self.interval,
+            city: self.city.clone(),
+            latitude: self.latitude,
+            longitude: self.longitude,
+            units: self.units,
+        }
+    }
+}
+
+/// A linear mapping in the binary cache.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompiledMapping {
+    pub from: [f64; 2],
+    pub to: [f64; 2],
+    pub clamp: bool,
+}
+
+impl CompiledMapping {
+    pub fn apply(&self, v: f64) -> f64 {
+        Mapping { from: self.from, to: self.to, clamp: self.clamp }.apply(v)
+    }
+}
+
+/// A value read from a source's field.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CompiledInput {
+    /// Index into [`CompiledScene::sources`].
+    pub source: u32,
+    pub field: Field,
+}
+
+/// A numeric property driven by an input.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompiledBinding {
+    pub target: Target,
+    /// Index of the mask driven, for mask targets.
+    pub mask: Option<u32>,
+    /// Index into [`CompiledScene::inputs`].
+    pub input: u32,
+    pub map: Option<CompiledMapping>,
+}
+
+/// A piece of a text node with placeholders.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TextPart {
+    Literal(String),
+    Input { input: u32, format: Format },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -86,6 +178,8 @@ pub struct CompiledNode {
     pub blend: BlendMode,
     pub kind: Kind,
     pub masks: Vec<CompiledMask>,
+    /// Properties driven by live values; they replace the values above.
+    pub bindings: Vec<CompiledBinding>,
     /// Whether anything in this subtree, or in what its masks read, can
     /// change over time.
     pub animated: bool,
@@ -114,7 +208,7 @@ pub enum CompiledMaskSource {
         feather: Animatable<f32>,
     },
     Gradient {
-        radial: bool,
+        kind: GradientKind,
         from: Animatable<Vec2>,
         to: Animatable<Vec2>,
     },
@@ -156,7 +250,11 @@ pub enum Kind {
 /// A text node's content.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompiledText {
+    /// The text as written (with its `{placeholders}`).
     pub text: String,
+    /// What is drawn when `text` has placeholders: literal pieces and
+    /// values, in order. Empty for plain text.
+    pub parts: Vec<TextPart>,
     pub family: String,
     /// Font asset the family comes from, if the scene ships one.
     pub font: Option<u32>,
@@ -192,6 +290,9 @@ impl CompiledScene {
             leads_to_read: HashMap::new(),
             assets: Vec::new(),
             asset_index: HashMap::new(),
+            sources: Vec::new(),
+            input_index: HashMap::new(),
+            inputs: Vec::new(),
             nodes: Vec::new(),
             ids: Vec::new(),
             pending: Vec::new(),
@@ -203,6 +304,8 @@ impl CompiledScene {
             canvas: Vec2::new(doc.canvas.width as f32, doc.canvas.height as f32),
             background: doc.canvas.background,
             assets: c.assets,
+            sources: c.sources,
+            inputs: c.inputs,
             nodes: c.nodes,
         })
     }
@@ -220,6 +323,11 @@ impl CompiledScene {
     /// Whether anything in the scene can change over time.
     pub fn is_animated(&self) -> bool {
         self.top_level().any(|i| self.nodes[i].animated)
+    }
+
+    /// Whether the scene reads live values from any source.
+    pub fn uses_sources(&self) -> bool {
+        !self.inputs.is_empty()
     }
 
     /// Whether drawing the scene needs the text engine: it has text, or
@@ -262,6 +370,9 @@ struct Compiler<'a> {
     leads_to_read: HashMap<NodeId, bool>,
     assets: Vec<CompiledAsset>,
     asset_index: HashMap<crate::document::AssetId, u32>,
+    sources: Vec<CompiledSource>,
+    inputs: Vec<CompiledInput>,
+    input_index: HashMap<CompiledInput, u32>,
     nodes: Vec<CompiledNode>,
     /// The document id of each compiled node.
     ids: Vec<NodeId>,
@@ -270,6 +381,17 @@ struct Compiler<'a> {
     pending: Vec<(usize, usize, NodeId)>,
     /// Clipped nodes and their bases.
     clipped: Vec<(usize, NodeId)>,
+}
+
+/// A literal template's text, with `{{` and `}}` written as braces.
+fn literal_of(t: &Template) -> String {
+    t.parts
+        .iter()
+        .map(|p| match p {
+            Part::Literal(s) => s.as_str(),
+            Part::Value { .. } => "",
+        })
+        .collect()
 }
 
 /// The layer mask that makes a clipped node show only where its base does.
@@ -333,8 +455,13 @@ impl Compiler<'_> {
                 Kind::Video { asset: self.asset(*asset, AssetKind::Video, *size, scale_bound), size: *size, crop: *crop }
             }
             Content::Text { text, family, font, weight, italic, size, color, align, width, line_height } => {
+                let template = Template::parse(text).expect("validated template");
+                let parts = if template.is_literal() { Vec::new() } else { self.template(&template) };
+                // `{{` and `}}` in a plain text are single braces.
+                let shown = if parts.is_empty() { literal_of(&template) } else { text.clone() };
                 Kind::Text(Box::new(CompiledText {
-                    text: text.clone(),
+                    text: shown,
+                    parts,
                     family: family.clone(),
                     font: font.map(|f| self.asset(f, AssetKind::Font, None, 1.0)),
                     weight: *weight,
@@ -352,6 +479,7 @@ impl Compiler<'_> {
         if let Some(b) = base {
             self.clipped.push((index, b));
         }
+        let bindings: Vec<CompiledBinding> = n.bindings.iter().map(|b| self.binding(b)).collect();
         let clip = base.map(clip_mask);
         let masks: Vec<CompiledMask> =
             n.masks.iter().chain(clip.as_ref()).enumerate().map(|(k, m)| self.mask(index, k, m, scale_bound)).collect();
@@ -360,9 +488,10 @@ impl Compiler<'_> {
             && t.scale.is_constant()
             && t.skew.is_constant()
             && n.opacity.is_constant())
+            || !bindings.is_empty()
             || match &kind {
                 Kind::Solid { color, .. } => !color.is_constant(),
-                Kind::Text(text) => !text.color.is_constant(),
+                Kind::Text(text) => !text.color.is_constant() || !text.parts.is_empty(),
                 Kind::AnimatedImage { .. } | Kind::Video { .. } => true,
                 Kind::Group | Kind::Image { .. } => false,
             }
@@ -381,6 +510,7 @@ impl Compiler<'_> {
             blend: n.blend,
             kind,
             masks,
+            bindings,
             animated: own_animated,
         });
         self.ids.push(id);
@@ -394,6 +524,44 @@ impl Compiler<'_> {
         me.animated |= subtree_animated;
     }
 
+    /// The index of the source `name` (declared, or the provider's default).
+    fn source(&mut self, name: &str) -> u32 {
+        if let Some(i) = self.sources.iter().position(|s| s.name == name) {
+            return i as u32;
+        }
+        // Validation guarantees the name resolves.
+        let decl = self.doc.source(name).expect("validated source");
+        self.sources.push(decl.into());
+        (self.sources.len() - 1) as u32
+    }
+
+    fn input(&mut self, r: &Reference) -> u32 {
+        let input = CompiledInput { source: self.source(&r.source), field: r.field.clone() };
+        if let Some(&i) = self.input_index.get(&input) {
+            return i;
+        }
+        let i = self.inputs.len() as u32;
+        self.inputs.push(input.clone());
+        self.input_index.insert(input, i);
+        i
+    }
+
+    fn template(&mut self, t: &Template) -> Vec<TextPart> {
+        t.parts
+            .iter()
+            .map(|p| match p {
+                Part::Literal(s) => TextPart::Literal(s.clone()),
+                Part::Value { reference, format } => TextPart::Input { input: self.input(reference), format: *format },
+            })
+            .collect()
+    }
+
+    fn binding(&mut self, b: &crate::bind::Binding) -> CompiledBinding {
+        let reference = b.reference().expect("validated binding");
+        let map = b.map.map(|m| CompiledMapping { from: m.from, to: m.to, clamp: m.clamp });
+        CompiledBinding { target: b.target, mask: b.mask.map(|m| m as u32), input: self.input(&reference), map }
+    }
+
     fn mask(&mut self, node: usize, k: usize, m: &Mask, scale_bound: f32) -> CompiledMask {
         let t = &m.transform;
         let source = match &m.source {
@@ -401,7 +569,7 @@ impl Compiler<'_> {
                 CompiledMaskSource::Shape { kind: *kind, size: *size, radius: radius.clone(), feather: feather.clone() }
             }
             MaskSource::Gradient { kind, from, to } => {
-                CompiledMaskSource::Gradient { radial: *kind == GradientKind::Radial, from: from.clone(), to: to.clone() }
+                CompiledMaskSource::Gradient { kind: *kind, from: from.clone(), to: to.clone() }
             }
             MaskSource::Image { asset, size, channel } => {
                 let bound = scale_bound * t.scale.max_by(|v| v.abs().max_element());
@@ -562,6 +730,7 @@ mod tests {
             opacity: 1.0.into(),
             blend: BlendMode::Normal,
             content: Content::Image { asset: AssetId(1), size: Some(Vec2::new(100.0, 2000.0)), crop: None },
+            bindings: Vec::new(),
             masks: Vec::new(),
             clip: false,
         });
@@ -702,5 +871,40 @@ mod tests {
 
     fn sample_compiled() -> CompiledScene {
         CompiledScene::compile(&sample(), Path::new(".")).unwrap()
+    }
+
+
+    #[test]
+    fn inputs_are_shared_and_only_visible_nodes_read_them() {
+        let doc = crate::document::tests::from_nodes(
+            "[1, 2, 3]",
+            r##"{ "id": 1, "content": { "type": "text", "size": 10, "text": "{cpu.total:.0} {time:%H:%M}" } },
+               { "id": 2, "bindings": [{ "target": "opacity", "source": "cpu.total" }, { "target": "rotation", "source": "time.minute_f" }],
+                 "content": { "type": "solid", "size": [1, 1], "color": "#ffffff" } },
+               { "id": 3, "visible": false, "content": { "type": "text", "size": 10, "text": "{ram.percent}" } }"##,
+        )
+        .unwrap();
+        let c = CompiledScene::compile(&doc, Path::new(".")).unwrap();
+        assert_eq!(c.sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["cpu", "time"]);
+        // cpu.total is read twice but listed once; the hidden node's ram is not read at all.
+        assert_eq!(c.inputs.len(), 3);
+        assert!(c.uses_sources());
+        assert!(c.nodes.iter().all(|n| n.animated), "values change, so every reader is animated");
+        let Kind::Text(t) = &c.nodes[0].kind else { panic!() };
+        assert_eq!(t.parts.len(), 3);
+        assert_eq!(c.nodes[1].bindings.len(), 2);
+        assert_eq!(c.nodes[1].bindings[0].input, 0);
+        // The compiled form survives the cache.
+        assert_eq!(CompiledScene::from_bytes(&c.to_bytes(7), 7), Some(c));
+    }
+
+    #[test]
+    fn plain_text_with_doubled_braces_is_compiled_to_its_literal() {
+        let doc = crate::document::tests::from_nodes("[1]", r##"{ "id": 1, "content": { "type": "text", "size": 10, "text": "a {{b}}" } }"##).unwrap();
+        let c = CompiledScene::compile(&doc, Path::new(".")).unwrap();
+        let Kind::Text(t) = &c.nodes[0].kind else { panic!() };
+        assert!(t.parts.is_empty());
+        assert_eq!(t.text, "a {b}");
+        assert!(!c.uses_sources() && !c.nodes[0].animated);
     }
 }

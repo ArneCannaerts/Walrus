@@ -58,6 +58,7 @@ flowchart LR
 - **Challenges:** glyph atlas per DPI; shared polling; time-zone correctness.
 - **Dependencies:** M2.
 - **Verified by:** provider tests (one poll for many subscribers, stops when hidden); DST/time-zone unit tests; golden images for clock designs; wakeups/s for a clock-only scene.
+- **Status (2026-12-09):** done except `gpu`, `media`, `calendar` providers and widget anchors per monitor/span (placement is by node position for now); see [[Walrus - Widgets and Clocks]] and ADR 0008. Wake-ups of the running host still to be measured with the displays on (`tools/measure-host.ps1`).
 
 ## M6: Studio part 1
 - **Builds:** egui studio app: wallpaper library (browse, import, categories, preview, presets), monitor manager (live arrangement, physical layout, mode setup), settings (profiles, startup, rules); IPC to host.

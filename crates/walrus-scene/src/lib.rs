@@ -10,6 +10,7 @@
 //!
 //! The render engine consumes snapshots only; it never reads scene state.
 
+pub mod bind;
 pub mod command;
 pub mod compiled;
 pub mod document;

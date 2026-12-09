@@ -21,7 +21,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec2};
 use std::collections::{HashMap, HashSet};
 use walrus_core::{Affine2, Color, RectF, SizeU};
-use walrus_scene::snapshot::{Mask, MaskChannel, MaskMode, MaskShape, MaskSource};
+use walrus_scene::snapshot::{GradientKind, Mask, MaskChannel, MaskMode, MaskShape, MaskSource};
 
 /// Pooled layers are sized in steps of this many pixels, so regions that
 /// move or grow a little keep reusing the same layer.
@@ -818,9 +818,15 @@ fn mask_instance(space: &Space, m: &Mask, flags: SampleFlags, source_size: Optio
             };
             (inv, kind, [size.x, size.y, *radius, *feather], [per_pixel, 0.0, 0.0, 0.0], MaskChannel::Alpha)
         }
-        MaskSource::Gradient { radial, to_output: placed, from, to } => {
+        MaskSource::Gradient { kind, to_output: placed, from, to } => {
             let inv = Affine2(placed.inverse().0 * to_output.0);
-            (inv, if *radial { 3 } else { 2 }, [from.x, from.y, to.x, to.y], [0.0; 4], MaskChannel::Alpha)
+            let per_pixel = 0.5 * (inv.0.x_axis.truncate().length() + inv.0.y_axis.truncate().length());
+            let kind = match kind {
+                GradientKind::Linear => 2,
+                GradientKind::Radial => 3,
+                GradientKind::Sweep => 6,
+            };
+            (inv, kind, [from.x, from.y, to.x, to.y], [per_pixel, 0.0, 0.0, 0.0], MaskChannel::Alpha)
         }
         MaskSource::Image { to_output: placed, uv, channel, .. } => {
             (Affine2(placed.inverse().0 * to_output.0), 4, [uv.x, uv.y, uv.width, uv.height], [0.0; 4], *channel)

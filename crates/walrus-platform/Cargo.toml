@@ -34,6 +34,11 @@ features = [
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_SystemInformation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Globalization",
+    "Win32_Networking_WinHttp",
 ]
 
 [lints]

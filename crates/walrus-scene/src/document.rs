@@ -13,6 +13,8 @@
 //!   lengths are canvas units (canvas pixels at 100% scale).
 
 use crate::SceneError;
+use crate::bind::{self, Binding, Provider, SourceDecl, Target, Template};
+pub use crate::snapshot::GradientKind;
 use crate::snapshot::{BlendMode, MaskChannel, MaskMode, MaskShape};
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
@@ -57,6 +59,10 @@ pub struct SceneDocument {
     pub canvas: Canvas,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<Asset>,
+    /// Data sources the scene's bindings and templates read, besides the
+    /// built-in default of each provider (`time`, `cpu`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceDecl>,
     /// Top-level nodes, back to front.
     #[serde(default)]
     pub root: Vec<NodeId>,
@@ -114,6 +120,10 @@ pub struct Node {
     #[serde(default, skip_serializing_if = "is_normal")]
     pub blend: BlendMode,
     pub content: Content,
+    /// Properties driven by live values (see [`crate::bind`]). They replace
+    /// the property's own value, and its animation, while the value exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<Binding>,
     /// Limits where the node shows; folded in order (see [`Mask`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub masks: Vec<Mask>,
@@ -136,6 +146,7 @@ impl Node {
             opacity: opaque(),
             blend: BlendMode::Normal,
             content,
+            bindings: Vec::new(),
             masks: Vec::new(),
             clip: false,
         }
@@ -207,7 +218,8 @@ pub enum MaskSource {
         #[serde(default = "zero", skip_serializing_if = "is_zero")]
         feather: Animatable<f32>,
     },
-    /// Full coverage at `from`, fading to none at `to`.
+    /// Full coverage at `from`, fading to none at `to`; or, for a sweep, the
+    /// sector given by `to` around `from`.
     Gradient { kind: GradientKind, from: Animatable<Vec2>, to: Animatable<Vec2> },
     /// An image's alpha or brightness. Outside the image nothing is covered.
     Image {
@@ -225,17 +237,6 @@ pub enum MaskSource {
         #[serde(default, skip_serializing_if = "is_alpha")]
         channel: MaskChannel,
     },
-}
-
-/// The shape of a gradient mask.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GradientKind {
-    /// Along the line from `from` to `to`.
-    #[default]
-    Linear,
-    /// By distance from `from`; `to` lies on the outer circle.
-    Radial,
 }
 
 fn zero() -> Animatable<f32> {
@@ -477,6 +478,7 @@ impl SceneDocument {
             name: String::new(),
             canvas: Canvas { width, height, background: Color::BLACK },
             assets: Vec::new(),
+            sources: Vec::new(),
             root: Vec::new(),
             nodes: Vec::new(),
         }
@@ -582,6 +584,7 @@ impl SceneDocument {
         }
         self.check_clips()?;
         self.check_mask_cycles(&nodes)?;
+        self.check_data()?;
         // A file is either a video or a picture: they are decoded differently.
         let videos: HashSet<AssetId> =
             self.nodes.iter().filter_map(|n| matches!(n.content, Content::Video { .. }).then(|| n.content.asset()).flatten()).collect();
@@ -613,6 +616,74 @@ impl SceneDocument {
 }
 
 impl SceneDocument {
+    /// Checks the declared sources, the templates in text and the bindings.
+    fn check_data(&self) -> Result<(), SceneError> {
+        let mut names = HashSet::new();
+        for s in &self.sources {
+            if !names.insert(s.name.as_str()) {
+                return Err(SceneError::Invalid(format!("source {:?} is declared twice", s.name)));
+            }
+            s.validate().map_err(|why| SceneError::Invalid(format!("source {:?}: {why}", s.name)))?;
+        }
+        for n in &self.nodes {
+            let fail = |why: String| Err(SceneError::Invalid(format!("{}: {why}", n.id)));
+            if let Content::Text { text, .. } = &n.content {
+                let template = match Template::parse(text) {
+                    Ok(t) => t,
+                    Err(why) => return fail(format!("text: {why}")),
+                };
+                for r in template.references() {
+                    if let Err(why) = bind::check_reference(&self.sources, r) {
+                        return fail(format!("text: {why}"));
+                    }
+                }
+            }
+            for (i, b) in n.bindings.iter().enumerate() {
+                if let Err(why) = self.check_binding(n, b) {
+                    return fail(format!("binding {i} ({:?}): {why}", b.source));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_binding(&self, n: &Node, b: &Binding) -> Result<(), String> {
+        let reference = b.reference()?;
+        match bind::check_reference(&self.sources, &reference)? {
+            Some(field) if field.text => return Err(format!("{} is text, not a number", b.source)),
+            Some(_) => {}
+            None => return Err("a formatted time is text, not a number".into()),
+        }
+        if let Some(m) = &b.map
+            && !m.is_valid()
+        {
+            return Err("map needs finite numbers and two different `from` values".into());
+        }
+        match (b.target.is_mask(), b.mask) {
+            (false, Some(_)) => return Err(format!("{:?} is a node property and takes no `mask`", b.target)),
+            (true, None) => return Err(format!("{:?} needs `mask`, the index of the mask it drives", b.target)),
+            _ => {}
+        }
+        if let Some(i) = b.mask {
+            let Some(mask) = n.masks.get(i) else { return Err(format!("the node has no mask {i}")) };
+            let sweep = matches!(mask.source, MaskSource::Gradient { kind: GradientKind::Sweep, .. });
+            if b.target == Target::Sweep && !sweep {
+                return Err(format!("mask {i} is not a sweep gradient"));
+            }
+        }
+        let driven = n.bindings.iter().filter(|o| o.target == b.target && o.mask == b.mask).count();
+        if driven > 1 {
+            return Err(format!("{:?} is driven by more than one binding", b.target));
+        }
+        Ok(())
+    }
+
+    /// The source a reference names: a declared one, or the built-in default
+    /// of the provider of that name.
+    pub fn source(&self, name: &str) -> Option<SourceDecl> {
+        self.sources.iter().find(|s| s.name == name).cloned().or_else(|| Provider::from_name(name).map(SourceDecl::default_for))
+    }
+
     /// The base a clipped node in `list` at `index` clips to: the nearest
     /// node below it that is not clipped itself.
     pub fn clip_base(&self, list: &[NodeId], index: usize) -> Option<NodeId> {
@@ -810,6 +881,7 @@ pub(crate) mod tests {
                 opacity: 1.0.into(),
                 blend: BlendMode::Normal,
                 content: Content::Image { asset: AssetId(1), size: Some(Vec2::new(1920.0, 1080.0)), crop: None },
+                bindings: Vec::new(),
                 masks: Vec::new(),
                 clip: false,
             },
@@ -832,6 +904,7 @@ pub(crate) mod tests {
                 ),
                 blend: BlendMode::Screen,
                 content: Content::Group { children: vec![NodeId(3)] },
+                bindings: Vec::new(),
                 masks: Vec::new(),
                 clip: false,
             },
@@ -845,6 +918,7 @@ pub(crate) mod tests {
                 opacity: 1.0.into(),
                 blend: BlendMode::Normal,
                 content: Content::Solid { size: Vec2::new(200.0, 100.0), color: Color::parse_hex("#ff8800").unwrap().into() },
+                bindings: Vec::new(),
                 masks: Vec::new(),
                 clip: false,
             },
@@ -1042,5 +1116,89 @@ pub(crate) mod tests {
         let mask = r##"{ "id": 1, "content": { "type": "solid", "size": [5, 5], "color": "#ffffff" }, "masks": [{ "source": { "image": { "asset": 3 } } }] }"##;
         assert!(error(mask).contains("shows the font"));
         with_font("[1]", &text(r#", "size": 10, "font": 3, "weight": 700, "italic": true"#)).unwrap();
+    }
+
+
+    fn with_sources(sources: &str, root: &str, nodes: &str) -> Result<SceneDocument, SceneError> {
+        SceneDocument::from_json(&format!(
+            r#"{{ "format_version": 1, "canvas": {{ "width": 100, "height": 100 }},
+                 "sources": {sources}, "root": {root}, "nodes": [{nodes}] }}"#
+        ))
+    }
+
+    const TOKYO: &str = r#"[{ "name": "tokyo", "provider": "time", "zone": "Asia/Tokyo" }]"#;
+
+    #[test]
+    fn sources_templates_and_bindings_round_trip() {
+        let doc = with_sources(
+            TOKYO,
+            "[1, 2]",
+            r##"{ "id": 1, "content": { "type": "text", "text": "{tokyo:%H:%M} {cpu.total:.0}% {{x}}", "size": 20 } },
+               { "id": 2, "bindings": [
+                    { "target": "rotation", "source": "tokyo.minute_f", "map": { "from": [0, 60], "to": [0, 360], "clamp": false } },
+                    { "target": "sweep", "mask": 0, "source": "cpu.total", "map": { "from": [0, 100], "to": [0, 360] } }
+                 ],
+                 "content": { "type": "solid", "size": [10, 10], "color": "#ffffff" },
+                 "masks": [{ "source": { "gradient": { "kind": "sweep", "from": [5, 5], "to": [0, 90] } } }] }"##,
+        )
+        .unwrap();
+        assert_eq!(doc.sources.len(), 1);
+        assert_eq!(doc.node(NodeId(2)).unwrap().bindings.len(), 2);
+        assert_eq!(SceneDocument::from_json(&doc.to_json()).unwrap(), doc);
+        // A document without data does not mention it.
+        let plain = from_nodes("[1]", &format!(r#"{{ "id": 1, {BOX} }}"#)).unwrap().to_json();
+        assert!(!plain.contains("sources") && !plain.contains("bindings"), "{plain}");
+        assert_eq!(doc.source("tokyo").unwrap().zone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(doc.source("cpu").unwrap().provider, Provider::Cpu);
+        assert!(doc.source("paris").is_none());
+    }
+
+    #[test]
+    fn data_mistakes_are_reported_where_they_are() {
+        let text = |t: &str| {
+            with_sources("[]", "[1]", &format!(r#"{{ "id": 1, "content": {{ "type": "text", "text": "{t}", "size": 20 }} }}"#))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(text("{cpu.nope}").contains("no field"), "{}", text("{cpu.nope}"));
+        assert!(text("{paris.hour}").contains("not a source"));
+        assert!(text("{cpu.total").contains("closing"));
+        assert!(text("{time:%Q}").contains("not supported"));
+
+        let binding = |b: &str, masks: &str| {
+            with_sources(
+                TOKYO,
+                "[1]",
+                &format!(r#"{{ "id": 1, {BOX}, "bindings": [{b}], "masks": [{masks}] }}"#),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        let sweep = r#"{ "source": { "gradient": { "kind": "sweep", "from": [5, 5], "to": [0, 90] } } }"#;
+        assert!(binding(r#"{ "target": "opacity", "source": "time.weekday_name" }"#, "").contains("text"));
+        assert!(binding(r#"{ "target": "opacity", "source": "cpu" }"#, "").contains("source.field"));
+        assert!(binding(r#"{ "target": "opacity", "mask": 0, "source": "cpu.total" }"#, sweep).contains("takes no"));
+        assert!(binding(r#"{ "target": "sweep", "source": "cpu.total" }"#, sweep).contains("needs `mask`"));
+        assert!(binding(r#"{ "target": "sweep", "mask": 3, "source": "cpu.total" }"#, sweep).contains("no mask 3"));
+        let linear = r#"{ "source": { "gradient": { "kind": "linear", "from": [0, 0], "to": [5, 0] } } }"#;
+        assert!(binding(r#"{ "target": "sweep", "mask": 0, "source": "cpu.total" }"#, linear).contains("not a sweep"));
+        assert!(
+            binding(r#"{ "target": "opacity", "source": "cpu.total", "map": { "from": [1, 1], "to": [0, 1] } }"#, "").contains("different")
+        );
+        let twice = r#"{ "target": "rotation", "source": "cpu.total" }, { "target": "rotation", "source": "ram.percent" }"#;
+        assert!(binding(twice, "").contains("more than one"));
+
+        let sources = |s: &str| with_sources(s, "[]", "").unwrap_err().to_string();
+        assert!(sources(r#"[{ "name": "a", "provider": "time" }, { "name": "a", "provider": "cpu" }]"#).contains("twice"));
+        assert!(sources(r#"[{ "name": "a b", "provider": "time" }]"#).contains("letters"));
+        assert!(sources(r#"[{ "name": "home", "provider": "weather" }]"#).contains("city"));
+        assert!(sources(r#"[{ "name": "a", "provider": "time", "bogus": 1 }]"#).contains("unknown field"));
+    }
+
+    #[test]
+    fn braces_in_plain_text_must_be_doubled() {
+        let doc = with_sources("[]", "[1]", r#"{ "id": 1, "content": { "type": "text", "text": "a {{b}} c", "size": 20 } }"#).unwrap();
+        assert!(doc.validate().is_ok());
+        assert!(with_sources("[]", "[1]", r#"{ "id": 1, "content": { "type": "text", "text": "a {b} c", "size": 20 } }"#).is_err());
     }
 }

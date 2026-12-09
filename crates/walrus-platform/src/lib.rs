@@ -15,9 +15,12 @@
 #![cfg(windows)]
 
 pub mod desktop;
+pub mod http;
+pub mod locale;
 pub mod monitors;
 mod service;
 pub mod shell;
+pub mod sysinfo;
 mod visibility;
 pub mod wait;
 

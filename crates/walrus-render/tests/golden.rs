@@ -118,8 +118,12 @@ fn load_scene(name: &str) -> CompiledScene {
 }
 
 fn render(scene: &CompiledScene, t: f64, view: &View) -> Vec<u8> {
+    render_with(scene, t, view, &Fixtures(scene))
+}
+
+fn render_with(scene: &CompiledScene, t: f64, view: &View, resources: &dyn Resources) -> Vec<u8> {
     let mut r = renderer().lock().unwrap_or_else(|e| e.into_inner());
-    let snap = evaluate(scene, t, view, &Fixtures(scene)).snapshot;
+    let snap = evaluate(scene, t, view, resources).snapshot;
     let Renderer { gpu, compositor, textures } = &mut *r;
     let mut engine = text_engine().lock().unwrap_or_else(|e| e.into_inner());
     textures.prepare_glyphs(&gpu.device, &gpu.queue, &mut engine, &snap.items);
@@ -252,4 +256,66 @@ fn image_and_layer_masks_and_clipping() {
 #[test]
 fn text() {
     golden("text", 0.0);
+}
+
+#[test]
+fn sweep_masks() {
+    golden("sweep", 0.0);
+}
+
+/// Test images plus a frozen clock and sample readings for live data.
+struct Live<'a> {
+    fixtures: Fixtures<'a>,
+    preview: std::cell::RefCell<walrus_widgets::Preview>,
+}
+
+impl Resources for Live<'_> {
+    fn image(&self, asset: u32) -> Option<Texture> {
+        self.fixtures.image(asset)
+    }
+    fn animated_frame(&self, asset: u32, time: f64) -> Option<(Texture, NextChange)> {
+        self.fixtures.animated_frame(asset, time)
+    }
+    fn video_frame(&self, asset: u32, time: f64) -> Option<(Texture, NextChange)> {
+        self.fixtures.video_frame(asset, time)
+    }
+    fn text_layout(&self, text: &str, style: &TextStyle) -> Option<Arc<TextLayout>> {
+        self.fixtures.text_layout(text, style)
+    }
+    fn input(&self, input: u32, _time: f64) -> Option<(walrus_scene::bind::Value, NextChange)> {
+        let v = self.preview.borrow_mut().value(self.fixtures.0, input)?;
+        Some((v, NextChange::Never))
+    }
+}
+
+/// Every widget design on one sheet, at Wednesday 9 December 2026, 14:07:23
+/// in Brussels.
+#[test]
+fn widget_designs() {
+    use glam::Vec2;
+    use walrus_widgets::designs::{Design, Spec, Style, insert};
+
+    let mut doc = SceneDocument::new(1280, 720);
+    doc.canvas.background = walrus_core::Color::parse_hex("#14171d").unwrap();
+    // Arial, one of the fonts the test engine has, rather than the system's default sans-serif.
+    let style = Style { zone: Some("Europe/Brussels".into()), family: "Arial".into(), ..Style::default() };
+    let designs = [
+        Design::Digital { seconds: true, date: true },
+        Design::Analog { smooth: false, numerals: false },
+        Design::Analog { smooth: false, numerals: true },
+        Design::Stacked,
+        Design::Rings { smooth: false },
+        Design::DateTile,
+        Design::Weather { city: "Brussels".into(), units: walrus_scene::bind::Units::Metric },
+        Design::System,
+    ];
+    for (i, design) in designs.into_iter().enumerate() {
+        let spec = Spec { size: 270.0, style: style.clone(), ..Spec::new(design) };
+        let at = Vec2::new(160.0 + 320.0 * (i % 4) as f32, 180.0 + 360.0 * (i / 4) as f32);
+        insert(&spec, &doc, at).apply(&mut doc).unwrap();
+    }
+    let scene = CompiledScene::compile(&doc, &golden_dir()).unwrap();
+    let live = Live { fixtures: Fixtures(&scene), preview: std::cell::RefCell::new(walrus_widgets::Preview::at(1_796_821_643)) };
+    let view = canvas_view(&scene);
+    check("widgets", view.size, &render_with(&scene, 0.0, &view, &live));
 }

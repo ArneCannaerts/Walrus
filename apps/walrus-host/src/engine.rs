@@ -36,6 +36,7 @@ use walrus_scene::CompiledScene;
 use walrus_scene::compiled::AssetKind;
 use walrus_scene::eval::{CacheScope, Resources, Texture, View, evaluate};
 use walrus_text::{TextLayout, TextStyle};
+use walrus_widgets::{Providers, SceneInputs, SourceId};
 
 /// Highest frame rate for continuously animating content (the Balanced
 /// performance profile). Lower on monitors with a lower refresh rate.
@@ -110,6 +111,8 @@ struct SceneRuntime {
     loaded: LoadedScene,
     /// Scene time 0.
     start: Instant,
+    /// The scene's live values (clocks, system load, weather).
+    inputs: SceneInputs,
 }
 
 #[derive(Debug)]
@@ -125,6 +128,12 @@ pub struct Engine {
     images: ImageSet,
     /// Fonts and text layout, while a shown scene has text.
     text: TextSystem,
+    /// Clocks and sampled values (CPU, memory, network, weather) that
+    /// scenes read; sampling runs only while a scene that reads a value is
+    /// visible.
+    providers: Providers,
+    /// The sampled sources running now, to notice when that has to change.
+    sampling: HashSet<SourceId>,
     paths: Paths,
     options: Options,
     config: Config,
@@ -156,6 +165,10 @@ impl Engine {
         let renderer = Renderer::new(&device_lost, waiter.waker())?;
         let loader = ImageLoader::new(waiter.waker()).context("could not start the image thread")?;
         let wake = waiter.waker();
+        let providers = Providers::new(Arc::new({
+            let wake = waiter.waker();
+            move || wake.wake()
+        }), paths.scene_cache.parent().map(|p| p.join("weather")));
         // Visibility tracking stays off: static wallpapers do not need it and
         // it costs wakeups while the user works. Animated content turns it on.
         let platform_options = PlatformOptions { tray: true, notify: Some(Box::new(move || wake.wake())), track_visibility: false };
@@ -170,6 +183,8 @@ impl Engine {
             loader,
             images: ImageSet::default(),
             text: TextSystem::default(),
+            providers,
+            sampling: HashSet::new(),
             paths,
             options,
             config,
@@ -209,6 +224,7 @@ impl Engine {
             if self.text.poll() {
                 self.invalidate_all();
             }
+            self.apply_samples();
             if self.quit {
                 break;
             }
@@ -219,6 +235,7 @@ impl Engine {
                 self.cache_epoch += 1;
             }
             let now = Instant::now();
+            self.sync_providers();
             self.sync_videos(now);
             for o in &mut self.outputs {
                 // Covered outputs skip animation frames; they catch up when uncovered.
@@ -260,6 +277,40 @@ impl Engine {
             return None;
         }
         self.outputs.iter().filter(|o| o.occlusion == Occlusion::Visible).filter_map(|o| o.next_due).min()
+    }
+
+    /// Runs the sampled sources the visible outputs' scenes read, and no
+    /// others: a covered or paused wallpaper costs nothing.
+    fn sync_providers(&mut self) {
+        let allowed = self.animation_allowed();
+        let mut wanted: HashSet<SourceId> = HashSet::new();
+        for o in self.outputs.iter().filter(|o| allowed && o.occlusion == Occlusion::Visible) {
+            if let Some(rt) = scene_runtime(&self.scenes, &o.wallpaper) {
+                wanted.extend(rt.inputs.sources());
+            }
+        }
+        if wanted != self.sampling {
+            self.providers.set_active(&wanted);
+            self.sampling = wanted;
+        }
+    }
+
+    /// Redraws the visible outputs whose scenes read a source that has a new
+    /// sample. Covered outputs catch up when they are uncovered.
+    fn apply_samples(&mut self) {
+        let updated = self.providers.take_updated();
+        if updated.is_empty() {
+            return;
+        }
+        let allowed = self.animation_allowed();
+        for o in &mut self.outputs {
+            if !(allowed && o.occlusion == Occlusion::Visible) {
+                continue;
+            }
+            if scene_runtime(&self.scenes, &o.wallpaper).is_some_and(|rt| updated.iter().any(|s| rt.inputs.sources().contains(s))) {
+                o.dirty = true;
+            }
+        }
     }
 
     /// Plays the videos some visible output shows, pauses the others, and
@@ -304,7 +355,7 @@ impl Engine {
                             tracing::debug!("{}: {occlusion:?}", o.monitor.name);
                             // Uncovered: animated content has not been drawn
                             // while hidden, so catch up now.
-                            if occlusion == Occlusion::Visible && o.next_due.is_some() {
+                            if occlusion == Occlusion::Visible && (o.next_due.is_some() || reads_live_values(&self.scenes, &o.wallpaper)) {
                                 o.dirty = true;
                             }
                         }
@@ -312,13 +363,17 @@ impl Engine {
                     }
                 }
             }
-            PlatformEvent::Power(p) => match p {
+            PlatformEvent::Power(p) => {
+                tracing::debug!("power event: {p:?}");
+                match p {
                 PowerEvent::DisplayOff => self.display_off = true,
                 PowerEvent::DisplayOn | PowerEvent::DisplayDimmed => self.display_off = false,
                 PowerEvent::Resumed => self.invalidate_all(),
                 PowerEvent::Suspending | PowerEvent::OnBattery(_) | PowerEvent::BatterySaver(_) => {}
-            },
+                }
+            }
             PlatformEvent::Session(s) => {
+                tracing::debug!("session event: {s:?}");
                 self.session_inactive = matches!(s, SessionEvent::Locked | SessionEvent::Inactive);
                 if !self.session_inactive {
                     // Cheap insurance: content can be lost across session switches.
@@ -331,7 +386,11 @@ impl Engine {
                     tracing::info!("{}", if self.user_paused { "paused" } else { "resumed" });
                     let _ = self.platform().send(PlatformCommand::SetPaused(self.user_paused));
                     if !self.user_paused {
-                        self.outputs.iter_mut().filter(|o| o.next_due.is_some()).for_each(|o| o.dirty = true);
+                        let scenes = &self.scenes;
+                        self.outputs
+                            .iter_mut()
+                            .filter(|o| o.next_due.is_some() || reads_live_values(scenes, &o.wallpaper))
+                            .for_each(|o| o.dirty = true);
                     }
                 }
                 TrayAction::Reload => self.reload_config(),
@@ -468,7 +527,10 @@ impl Engine {
                 continue;
             }
             let rt = match scenes::load(path, &self.paths.scene_cache) {
-                Ok(loaded) => Some(SceneRuntime { loaded, start: Instant::now() }),
+                Ok(loaded) => {
+                    let inputs = SceneInputs::bind(&mut self.providers, &loaded.scene);
+                    Some(SceneRuntime { loaded, start: Instant::now(), inputs })
+                }
                 Err(e) => {
                     tracing::error!("{e:#}");
                     None
@@ -601,7 +663,14 @@ impl Engine {
                     view.cache = Some(CacheScope { scope: o.cache_scope, epoch: self.cache_epoch });
                     let t = now.saturating_duration_since(rt.start).as_secs_f64();
                     let text = self.text.engine();
-                    let resources = HostResources { scene: &rt.loaded.scene, images: &self.images, videos: &self.videos, text, now };
+                    let resources = HostResources {
+                        scene: &rt.loaded.scene,
+                        images: &self.images,
+                        videos: &self.videos,
+                        text,
+                        live: Live { providers: &self.providers, inputs: &rt.inputs },
+                        now,
+                    };
                     let ev = evaluate(&rt.loaded.scene, t, &view, &resources);
                     if let Some(engine) = text {
                         r.textures.prepare_glyphs(&r.gpu.device, &r.gpu.queue, &mut engine.borrow_mut(), &ev.snapshot.items);
@@ -740,6 +809,11 @@ fn scene_runtime<'a>(scenes: &'a HashMap<PathBuf, Option<SceneRuntime>>, w: &Wal
     scenes.get(w.scene()?)?.as_ref()
 }
 
+/// Whether the wallpaper is a scene that reads live values.
+fn reads_live_values(scenes: &HashMap<PathBuf, Option<SceneRuntime>>, w: &Wallpaper) -> bool {
+    scene_of(scenes, w).is_some_and(CompiledScene::uses_sources)
+}
+
 fn scene_of<'a>(scenes: &'a HashMap<PathBuf, Option<SceneRuntime>>, w: &Wallpaper) -> Option<&'a CompiledScene> {
     scene_runtime(scenes, w).map(|rt| &rt.loaded.scene)
 }
@@ -767,7 +841,14 @@ struct HostResources<'a> {
     videos: &'a VideoSet,
     /// `None` while fonts are loading (or no shown scene has text).
     text: Option<&'a RefCell<TextEngine>>,
+    live: Live<'a>,
     now: Instant,
+}
+
+/// The scene's live values.
+struct Live<'a> {
+    providers: &'a Providers,
+    inputs: &'a SceneInputs,
 }
 
 impl Resources for HostResources<'_> {
@@ -796,6 +877,10 @@ impl Resources for HostResources<'_> {
 
     fn text_layout(&self, text: &str, style: &TextStyle) -> Option<Arc<TextLayout>> {
         Some(self.text?.borrow_mut().layout(text, style))
+    }
+
+    fn input(&self, input: u32, time: f64) -> Option<(walrus_scene::bind::Value, NextChange)> {
+        self.live.inputs.read(self.live.providers, input, time)
     }
 }
 

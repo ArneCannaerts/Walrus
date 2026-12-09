@@ -18,6 +18,7 @@
 //   3 radial      c = from.xy, to.xy
 //   4 image       c = uv rect (u0 v0 du dv); local is the image's unit square
 //   5 layer       local is the layer's normalized position
+//   6 sweep       c = centre.xy, start angle, extent (radians)   d.x = local units per pixel
 
 struct Instance {
     @location(0) a: vec4<f32>,
@@ -123,6 +124,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         case 3u: {
             let t = length(p - in.c.xy) / max(length(in.c.zw - in.c.xy), 1e-6);
             m = 1.0 - clamp(t, 0.0, 1.0);
+        }
+        case 6u: {
+            // Angle from the sector's start edge, clockwise from twelve
+            // o'clock, in [0, 2 pi). The edges are soft by one pixel of arc
+            // length; a full circle has no edges (and no seam).
+            let tau = 6.2831853;
+            let q = p - in.c.xy;
+            let theta = atan2(q.x, -q.y);
+            let turn = theta - in.c.z;
+            let a = turn - tau * floor(turn / tau);
+            let r = length(q);
+            let w = max(in.d.x, 1e-6);
+            let edge = in.c.w;
+            // Coverage from the start edge's two sides, and the end edge.
+            let across = clamp(0.5 + r * a / w, 0.0, 1.0) * clamp(0.5 + r * (edge - a) / w, 0.0, 1.0);
+            let wrapped = clamp(0.5 + r * (a - tau) / w, 0.0, 1.0) * clamp(0.5 + r * (edge - (a - tau)) / w, 0.0, 1.0);
+            m = select(max(across, wrapped), 1.0, edge >= tau - 1e-4);
+            if (edge <= 0.0) {
+                m = 0.0;
+            }
         }
         case 4u: {
             let inside = all(p >= vec2<f32>(0.0)) && all(p <= vec2<f32>(1.0));

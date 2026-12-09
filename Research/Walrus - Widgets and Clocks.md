@@ -38,3 +38,12 @@ A clock is a widget whose provider is `time` (with time zone, 12/24h, locale) an
 - **Transitions:** digit roll, fade, slide, flip, implemented as animatable properties driven by `time` with the change moment known in advance.
 - **Correctness:** time-zone math via jiff (DST transitions, unusual offsets); tests for DST edges, 12/24h, locale date formats.
 - **Efficiency:** the time provider publishes "next change" (next second, or next minute if seconds are not shown), so a minute clock wakes the host once a minute.
+
+## Status after M5 (2026-12-09)
+Built and documented in `docs/adr/0008-m5-widgets-and-clocks.md`; this note keeps the plan, the ADR the decisions.
+
+- **Done:** providers `time`, `cpu`, `ram`, `net`, `uptime`, `weather` (Open-Meteo, cached, back-off); shared per source, sampled only while a visible output's scene reads them; one wake-up per sample; clock providers publish their next change (DST-correct, locale names from Windows). Scene format has `sources`, text templates and property bindings; a new `sweep` mask gives arcs and rings.
+- **Deviation from the plan above:** clock designs are *generated* by Rust functions (`walrus_widgets::designs`) into ordinary nodes instead of template files with a parameter schema, because options change a design's structure (number of cities, numerals) and the studio regenerates a widget when options change. The result is still a plain subtree; template packages can come later by saving one.
+- **Designs:** digital, analog (ticking or smooth), stacked, rings, world clock, date tile, plus a weather card and a system monitor.
+- **Not yet:** `gpu`, `media`, `calendar` providers; digit transitions and colour bindings; plugin providers (M9).
+- **Costs measured:** ticking analog clock 0.3 ms CPU once a second; digital minute clock 0.04 ms once a minute; smooth second hand about 2% of one core.

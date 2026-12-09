@@ -6,6 +6,7 @@
 //! and leaves the document unchanged.
 
 use crate::SceneError;
+use crate::bind::SourceDecl;
 use crate::document::{Asset, AssetId, Canvas, Content, MaskSource, Node, NodeId, SceneDocument};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -45,6 +46,12 @@ pub enum Command {
     RemoveAsset {
         id: AssetId,
     },
+    /// Replaces the scene's declared data sources (see [`crate::bind`]).
+    SetSources(Vec<SourceDecl>),
+    /// Several edits that count as one step: they apply in order, or none
+    /// does. Intermediate states need not be valid, only the end result (so a
+    /// widget can bring its sources and its nodes together).
+    Batch(Vec<Command>),
 }
 
 impl Command {
@@ -124,6 +131,15 @@ impl Command {
                 let id = asset.id;
                 doc.assets.push(asset);
                 Ok(Command::RemoveAsset { id })
+            }
+            Command::SetSources(sources) => Ok(Command::SetSources(std::mem::replace(&mut doc.sources, sources))),
+            Command::Batch(cmds) => {
+                let mut inverses = Vec::with_capacity(cmds.len());
+                for c in cmds {
+                    inverses.push(c.apply_unchecked(doc)?);
+                }
+                inverses.reverse();
+                Ok(Command::Batch(inverses))
             }
             Command::RemoveAsset { id } => {
                 if let Some(user) = doc.nodes.iter().find(|n| n.assets().any(|a| a == id)) {
@@ -292,6 +308,7 @@ mod tests {
             opacity: 1.0.into(),
             blend: BlendMode::Normal,
             content: Content::Solid { size: Vec2::ONE, color: Color::WHITE.into() },
+            bindings: Vec::new(),
             masks: Vec::new(),
             clip: false,
         }
@@ -357,6 +374,47 @@ mod tests {
             assert!(cmd.clone().apply(&mut doc).is_err(), "{cmd:?}");
             assert_eq!(doc, before);
         }
+    }
+
+    #[test]
+    fn sources_and_batches_undo_as_one_step() {
+        use crate::bind::{Provider, SourceDecl};
+        let tokyo = SourceDecl { name: "tokyo".into(), provider: Provider::Time, zone: Some("Asia/Tokyo".into()), ..Default::default() };
+        let mut label = solid(10);
+        label.content = Content::Text {
+            text: "{tokyo:%H:%M}".into(),
+            family: "sans-serif".into(),
+            font: None,
+            weight: 400,
+            italic: false,
+            size: 20.0,
+            color: Color::WHITE.into(),
+            align: Default::default(),
+            width: None,
+            line_height: 1.2,
+        };
+        // The text alone is invalid, the sources alone are fine; together
+        // they are one step.
+        let mut doc = sample();
+        let before = doc.clone();
+        assert!(Command::Insert { parent: None, index: 0, nodes: vec![label.clone()] }.apply(&mut doc).is_err());
+        let mut h = History::default();
+        let batch = Command::Batch(vec![
+            Command::SetSources(vec![tokyo.clone()]),
+            Command::Insert { parent: None, index: 0, nodes: vec![label.clone()] },
+        ]);
+        h.apply(&mut doc, batch).unwrap();
+        assert_eq!(doc.sources, vec![tokyo]);
+        assert_eq!(doc.root[0], NodeId(10));
+        assert!(h.undo(&mut doc).unwrap());
+        assert_eq!(doc, before);
+        assert!(h.redo(&mut doc).unwrap());
+        assert_eq!(doc.sources.len(), 1);
+        // A batch that fails midway changes nothing.
+        let before = doc.clone();
+        let bad = Command::Batch(vec![Command::Remove { id: NodeId(10) }, Command::Remove { id: NodeId(10) }]);
+        assert!(bad.apply(&mut doc).is_err());
+        assert_eq!(doc, before);
     }
 
     #[test]

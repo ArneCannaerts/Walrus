@@ -82,6 +82,22 @@ pub enum MaskShape {
     Ellipse,
 }
 
+/// The shape of a gradient mask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GradientKind {
+    /// Along the line from `from` to `to`.
+    #[default]
+    Linear,
+    /// By distance from `from`; `to` lies on the outer circle.
+    Radial,
+    /// Around `from`: covers an angular sector. `to.x` is the angle the
+    /// sector starts at and `to.y` its extent, both in degrees; angles run
+    /// clockwise from twelve o'clock. Together with a ring-shaped shape mask
+    /// this draws progress arcs and clock rings.
+    Sweep,
+}
+
 /// Where a mask's coverage comes from, resolved to output pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MaskSource {
@@ -96,9 +112,9 @@ pub enum MaskSource {
         /// Width of the soft edge, centred on the outline, local units.
         feather: f32,
     },
-    /// Full coverage at `from`, none at `to` (local units), linearly along
-    /// the line between them, or by distance from `from` when `radial`.
-    Gradient { radial: bool, to_output: Affine2, from: Vec2, to: Vec2 },
+    /// See [`GradientKind`]. For `Sweep`, `to` is the sector's start angle
+    /// and extent in *radians* here.
+    Gradient { kind: GradientKind, to_output: Affine2, from: Vec2, to: Vec2 },
     /// A texture covering the unit square mapped by `to_output`; nothing
     /// outside it.
     Image { key: TextureKey, to_output: Affine2, uv: RectF, channel: MaskChannel },

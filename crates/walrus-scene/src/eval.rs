@@ -13,9 +13,12 @@
 //! so a "static background + animated clock" frame costs one textured quad
 //! plus the clock.
 
-use crate::compiled::{AssetKind, CompiledMask, CompiledMaskSource, CompiledNode, CompiledScene, CompiledText, Kind};
+use crate::bind::{Target, Value};
+use crate::compiled::{
+    AssetKind, CompiledBinding, CompiledMask, CompiledMaskSource, CompiledNode, CompiledScene, CompiledText, Kind, TextPart,
+};
 use crate::document::TextAlign;
-use crate::snapshot::{BlendMode, CacheKey, DrawItem, FrameSnapshot, GlyphRun, Mask, MaskSource, Quad, QuadSource, TextureKey, Wrap};
+use crate::snapshot::{BlendMode, CacheKey, DrawItem, FrameSnapshot, GlyphRun, GradientKind, Mask, MaskSource, Quad, QuadSource, TextureKey, Wrap};
 use glam::{Mat3, Vec2, Vec3};
 use std::sync::Arc;
 use walrus_core::Animatable;
@@ -46,6 +49,16 @@ pub trait Resources {
     /// loading. The default has no text engine.
     fn text_layout(&self, text: &str, style: &TextStyle) -> Option<Arc<TextLayout>> {
         let _ = (text, style);
+        None
+    }
+    /// The live value of input `input` (an index into
+    /// [`CompiledScene::inputs`]) at scene time `time`, and when it next
+    /// changes by itself (a clock knows; a sampled value is `Never`, because
+    /// the host redraws when a new sample arrives). `None` while the value
+    /// is not available (weather not fetched yet): text shows `--` and
+    /// bound properties keep their own value.
+    fn input(&self, input: u32, time: f64) -> Option<(Value, NextChange)> {
+        let _ = (input, time);
         None
     }
 }
@@ -201,9 +214,8 @@ impl Evaluator<'_> {
     fn draw_node(&mut self, i: usize, parent: Mat3, out: &mut Vec<DrawItem>) {
         let n = &self.scene.nodes[i];
         let t = self.t;
-        self.watch_placement(&n.position, &n.rotation, &n.scale, &n.skew);
-        self.watch(n.opacity.next_change(t));
-        let opacity = n.opacity.value_at(t).clamp(0.0, 1.0);
+        let p = self.placed(n);
+        let opacity = p.opacity.clamp(0.0, 1.0);
         if opacity <= 0.0 {
             // Invisible right now; the opacity track says when that ends.
             return;
@@ -214,7 +226,7 @@ impl Evaluator<'_> {
         let (opacity_inside, blend_inside) = if masked { (1.0, BlendMode::Normal) } else { (opacity, n.blend) };
         let mut content = Vec::new();
         let target = if masked { &mut content } else { &mut *out };
-        let local = |size| parent * local_matrix(n, t, size);
+        let local = |size| parent * local_matrix(&p, n.anchor, size);
         let node_space = match &n.kind {
             Kind::Group => {
                 let m = local(Vec2::ZERO);
@@ -233,7 +245,7 @@ impl Evaluator<'_> {
                     self.incomplete = true;
                     return;
                 };
-                self.texture(n, parent, tex, *size, *crop, opacity_inside, blend_inside, target)
+                self.texture(n, &p, parent, tex, *size, *crop, opacity_inside, blend_inside, target)
             }
             Kind::AnimatedImage { asset, size, crop, speed } => {
                 let rate = *speed as f64;
@@ -242,7 +254,7 @@ impl Evaluator<'_> {
                     return;
                 };
                 self.watch(next.from_local(0.0, rate));
-                self.texture(n, parent, tex, *size, *crop, opacity_inside, blend_inside, target)
+                self.texture(n, &p, parent, tex, *size, *crop, opacity_inside, blend_inside, target)
             }
             Kind::Video { asset, size, crop } => {
                 let Some((tex, next)) = self.resources.video_frame(*asset, t) else {
@@ -250,9 +262,9 @@ impl Evaluator<'_> {
                     return;
                 };
                 self.watch(next);
-                self.texture(n, parent, tex, *size, *crop, opacity_inside, blend_inside, target)
+                self.texture(n, &p, parent, tex, *size, *crop, opacity_inside, blend_inside, target)
             }
-            Kind::Text(text) => match self.text(n, parent, text, opacity_inside, blend_inside, target) {
+            Kind::Text(text) => match self.text(n, &p, parent, text, opacity_inside, blend_inside, target) {
                 Some(m) => m,
                 None => return,
             },
@@ -265,6 +277,89 @@ impl Evaluator<'_> {
         if let Some(masks) = self.masks(n, node_space) {
             out.push(DrawItem::Masked { items: content, masks, opacity, blend: n.blend });
         }
+    }
+
+    /// The value input `input` has now, noting when it next changes.
+    fn read(&mut self, input: u32) -> Option<Value> {
+        let (value, next) = self.resources.input(input, self.t)?;
+        self.watch(next);
+        Some(value)
+    }
+
+    /// What binding `b` makes of its input, if there is one.
+    fn bound(&mut self, b: &CompiledBinding) -> Option<f32> {
+        let v = self.read(b.input)?.as_number()?;
+        let v = b.map.map_or(v, |m| m.apply(v));
+        v.is_finite().then_some(v as f32)
+    }
+
+    /// Node `n`'s placement and opacity now, with its bindings applied. A
+    /// property a binding drives is not watched for its own animation.
+    fn placed(&mut self, n: &CompiledNode) -> Placed {
+        let t = self.t;
+        let mut p = Placed {
+            position: n.position.value_at(t),
+            rotation: n.rotation.value_at(t),
+            scale: n.scale.value_at(t),
+            skew: n.skew.value_at(t),
+            opacity: n.opacity.value_at(t),
+        };
+        let mut driven = [false; 7];
+        for b in n.bindings.iter().filter(|b| b.mask.is_none()) {
+            let Some(v) = self.bound(b) else { continue };
+            let slot = match b.target {
+                Target::Opacity => {
+                    p.opacity = v;
+                    0
+                }
+                Target::Rotation => {
+                    p.rotation = v.to_radians();
+                    1
+                }
+                Target::Scale => {
+                    p.scale = Vec2::splat(v);
+                    2
+                }
+                Target::ScaleX => {
+                    p.scale.x = v;
+                    3
+                }
+                Target::ScaleY => {
+                    p.scale.y = v;
+                    4
+                }
+                Target::X => {
+                    p.position.x = v;
+                    5
+                }
+                Target::Y => {
+                    p.position.y = v;
+                    6
+                }
+                Target::Sweep | Target::MaskOpacity => continue,
+            };
+            driven[slot] = true;
+        }
+        if !driven[0] {
+            self.watch(n.opacity.next_change(t));
+        }
+        if !driven[1] {
+            self.watch(n.rotation.next_change(t));
+        }
+        if !(driven[2] || (driven[3] && driven[4])) {
+            self.watch(n.scale.next_change(t));
+        }
+        if !(driven[5] && driven[6]) {
+            self.watch(n.position.next_change(t));
+        }
+        self.watch(n.skew.next_change(t));
+        p
+    }
+
+    /// The value of mask `k`'s property `target` when a binding drives it.
+    fn mask_bound(&mut self, n: &CompiledNode, k: usize, target: Target) -> Option<f32> {
+        let b = n.bindings.iter().find(|b| b.target == target && b.mask == Some(k as u32))?;
+        self.bound(b)
     }
 
     fn watch_placement(
@@ -285,7 +380,7 @@ impl Evaluator<'_> {
     fn masks(&mut self, n: &CompiledNode, node_space: Mat3) -> Option<Vec<Mask>> {
         let t = self.t;
         let mut masks = Vec::with_capacity(n.masks.len());
-        for m in &n.masks {
+        for (k, m) in n.masks.iter().enumerate() {
             self.watch_placement(&m.position, &m.rotation, &m.scale, &m.skew);
             self.watch(m.opacity.next_change(t));
             let place = |size| Affine2(node_space * mask_matrix(m, t, size));
@@ -301,10 +396,15 @@ impl Evaluator<'_> {
                         feather: feather.value_at(t).max(0.0),
                     }
                 }
-                CompiledMaskSource::Gradient { radial, from, to } => {
+                CompiledMaskSource::Gradient { kind, from, to } => {
                     self.watch(from.next_change(t));
                     self.watch(to.next_change(t));
-                    MaskSource::Gradient { radial: *radial, to_output: place(Vec2::ZERO), from: from.value_at(t), to: to.value_at(t) }
+                    let mut to = to.value_at(t);
+                    if *kind == GradientKind::Sweep {
+                        let extent = self.mask_bound(n, k, Target::Sweep).unwrap_or(to.y);
+                        to = Vec2::new(to.x.to_radians(), extent.clamp(0.0, 360.0).to_radians());
+                    }
+                    MaskSource::Gradient { kind: *kind, to_output: place(Vec2::ZERO), from: from.value_at(t), to }
                 }
                 CompiledMaskSource::Image { asset, size, channel } => {
                     let tex = self.mask_texture(*asset)?;
@@ -326,7 +426,8 @@ impl Evaluator<'_> {
                     MaskSource::Layer { items, channel: *channel }
                 }
             };
-            masks.push(Mask { source, mode: m.mode, opacity: m.opacity.value_at(t).clamp(0.0, 1.0), invert: m.invert });
+            let opacity = self.mask_bound(n, k, Target::MaskOpacity).unwrap_or_else(|| m.opacity.value_at(t));
+            masks.push(Mask { source, mode: m.mode, opacity: opacity.clamp(0.0, 1.0), invert: m.invert });
         }
         Some(masks)
     }
@@ -365,8 +466,8 @@ impl Evaluator<'_> {
         let mut m = self.root;
         for &g in chain.iter().rev() {
             let n = &self.scene.nodes[g];
-            self.watch_placement(&n.position, &n.rotation, &n.scale, &n.skew);
-            m *= local_matrix(n, self.t, Vec2::ZERO);
+            let p = self.placed(n);
+            m *= local_matrix(&p, n.anchor, Vec2::ZERO);
         }
         m
     }
@@ -376,6 +477,7 @@ impl Evaluator<'_> {
     fn texture(
         &mut self,
         n: &CompiledNode,
+        p: &Placed,
         parent: Mat3,
         tex: Texture,
         size: Option<Vec2>,
@@ -391,7 +493,7 @@ impl Evaluator<'_> {
         };
         let size = size.unwrap_or(natural);
         let source = QuadSource::Texture { key: tex.key, wrap: Wrap::Clamp };
-        let m = parent * local_matrix(n, self.t, size);
+        let m = parent * local_matrix(p, n.anchor, size);
         self.quad(m, size, source, uv, opacity, blend, out);
         m
     }
@@ -407,9 +509,11 @@ impl Evaluator<'_> {
 
     /// Lays out and places a text node; returns its box matrix, or `None`
     /// (and `incomplete`) while the text engine is not ready.
+    #[allow(clippy::too_many_arguments)]
     fn text(
         &mut self,
         n: &CompiledNode,
+        p: &Placed,
         parent: Mat3,
         text: &CompiledText,
         opacity: f32,
@@ -435,12 +539,19 @@ impl Evaluator<'_> {
             },
             wrap_width: text.width.map(|w| w * k),
         };
-        let Some(layout) = self.resources.text_layout(&text.text, &style) else {
+        let filled;
+        let content: &str = if text.parts.is_empty() {
+            &text.text
+        } else {
+            filled = self.fill(&text.parts);
+            &filled
+        };
+        let Some(layout) = self.resources.text_layout(content, &style) else {
             self.incomplete = true;
             return None;
         };
         let box_size = layout.size / k;
-        let m = parent * local_matrix(n, t, box_size);
+        let m = parent * local_matrix(p, n.anchor, box_size);
         if layout.is_empty() {
             return Some(m);
         }
@@ -464,6 +575,21 @@ impl Evaluator<'_> {
         let color = text.color.value_at(t);
         out.push(DrawItem::Glyphs(GlyphRun { glyphs, transform, color, opacity, blend, bounds }));
         Some(m)
+    }
+
+    /// A text template with its values filled in; `--` where one is missing.
+    fn fill(&mut self, parts: &[TextPart]) -> String {
+        let mut s = String::new();
+        for part in parts {
+            match part {
+                TextPart::Literal(l) => s.push_str(l),
+                TextPart::Input { input, format } => match self.read(*input) {
+                    Some(v) => s.push_str(&format.apply(&v)),
+                    None => s.push_str("--"),
+                },
+            }
+        }
+        s
     }
 
     fn group(&mut self, i: usize, n: &CompiledNode, m: Mat3, opacity: f32, blend: BlendMode, out: &mut Vec<DrawItem>) {
@@ -501,9 +627,22 @@ impl Evaluator<'_> {
     }
 }
 
+/// A node's placement and opacity at the time being evaluated: its own
+/// animation, replaced by bound values where there are any.
+#[derive(Clone, Copy, Debug)]
+struct Placed {
+    position: Vec2,
+    /// Radians.
+    rotation: f32,
+    scale: Vec2,
+    /// Radians.
+    skew: Vec2,
+    opacity: f32,
+}
+
 /// A node's box of `size` in its parent's space.
-fn local_matrix(n: &CompiledNode, t: f64, size: Vec2) -> Mat3 {
-    placement(n.position.value_at(t), n.rotation.value_at(t), n.scale.value_at(t), n.skew.value_at(t), n.anchor, size)
+fn local_matrix(p: &Placed, anchor: Vec2, size: Vec2) -> Mat3 {
+    placement(p.position, p.rotation, p.scale, p.skew, anchor, size)
 }
 
 /// A mask's box of `size` in its node's space.
@@ -955,5 +1094,173 @@ mod tests {
         let e = evaluate(&text_scene(r#"{ "position": [100, 100] }"#, None), 0.0, &identity_view(), &Ready);
         assert!(e.incomplete);
         assert!(glyph_runs(&e.snapshot.items).is_empty());
+    }
+
+
+    // ---- live values -----------------------------------------------------
+
+    /// Hands out fixed values by `source.field` name and records the text
+    /// it is asked to lay out (there is no text engine).
+    struct Live<'a> {
+        scene: &'a CompiledScene,
+        values: Vec<(&'static str, Value, NextChange)>,
+        laid_out: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl<'a> Live<'a> {
+        fn new(scene: &'a CompiledScene, values: Vec<(&'static str, Value, NextChange)>) -> Self {
+            Live { scene, values, laid_out: Default::default() }
+        }
+    }
+
+    impl Resources for Live<'_> {
+        fn image(&self, _: u32) -> Option<Texture> {
+            None
+        }
+        fn animated_frame(&self, _: u32, _: f64) -> Option<(Texture, NextChange)> {
+            None
+        }
+        fn video_frame(&self, _: u32, _: f64) -> Option<(Texture, NextChange)> {
+            None
+        }
+        fn text_layout(&self, text: &str, _: &TextStyle) -> Option<Arc<TextLayout>> {
+            self.laid_out.borrow_mut().push(text.to_owned());
+            None
+        }
+        fn input(&self, input: u32, _: f64) -> Option<(Value, NextChange)> {
+            let i = &self.scene.inputs[input as usize];
+            let source = &self.scene.sources[i.source as usize].name;
+            let field = match &i.field {
+                crate::bind::Field::Named(n) => n.clone(),
+                crate::bind::Field::Strftime(f) => f.clone(),
+            };
+            let name = format!("{source}.{field}");
+            self.values.iter().find(|(n, ..)| *n == name).map(|(_, v, c)| (v.clone(), *c))
+        }
+    }
+
+    fn data_scene(nodes: &str, root: &str) -> CompiledScene {
+        masked_scene(root, nodes)
+    }
+
+    #[test]
+    fn bound_properties_replace_their_animation() {
+        let scene = data_scene(
+            r##"{ "id": 1, "transform": { "position": [50, 50], "anchor": [0, 0], "rotation": 10 },
+                  "opacity": { "keyframes": [{ "time": 0, "value": 0 }, { "time": 1, "value": 1 }] },
+                  "bindings": [
+                    { "target": "rotation", "source": "time.minute_f", "map": { "from": [0, 60], "to": [0, 360] } },
+                    { "target": "opacity", "source": "cpu.total", "map": { "from": [0, 100], "to": [0.2, 1] } },
+                    { "target": "x", "source": "ram.percent" },
+                    { "target": "scale_x", "source": "net.down_mbit" }
+                  ],
+                  "content": { "type": "solid", "size": [10, 0.5], "color": "#ffffff" } }"##,
+            "[1]",
+        );
+        let live = Live::new(
+            &scene,
+            vec![
+                ("time.minute_f", Value::Number(15.0), NextChange::At(2.5)),
+                ("cpu.total", Value::Number(50.0), NextChange::Never),
+                ("ram.percent", Value::Number(20.0), NextChange::Never),
+                ("net.down_mbit", Value::Number(3.0), NextChange::Never),
+            ],
+        );
+        let e = evaluate(&scene, 0.0, &identity_view(), &live);
+        let [q] = quads(&e.snapshot.items)[..] else { panic!("{:?}", e.snapshot.items) };
+        // A quarter of a turn, 60% opacity (not the fade's 0), 20 px right.
+        assert!((q.opacity - 0.6).abs() < 1e-6, "{}", q.opacity);
+        let m = q.transform.0;
+        assert!((m.z_axis.x - 20.0).abs() < 1e-4 && (m.z_axis.y - 50.0).abs() < 1e-4, "{m:?}");
+        // x axis points down after a quarter turn, scaled by 3 and the box width 10.
+        assert!(m.x_axis.x.abs() < 1e-4 && (m.x_axis.y - 30.0).abs() < 1e-3, "{m:?}");
+        // The clock input says when it changes next; the other inputs wait for new samples.
+        assert_eq!(e.next_change, NextChange::At(2.5));
+    }
+
+    #[test]
+    fn missing_values_leave_the_property_as_it_is() {
+        let scene = data_scene(
+            r##"{ "id": 1, "transform": { "rotation": 90 }, "bindings": [{ "target": "rotation", "source": "weather.temperature" }],
+                  "content": { "type": "solid", "size": [10, 10], "color": "#ffffff" } }"##,
+            "[1]",
+        );
+        let e = evaluate(&scene, 0.0, &identity_view(), &Live::new(&scene, vec![]));
+        let [q] = quads(&e.snapshot.items)[..] else { panic!() };
+        assert!((q.transform.0.x_axis.y - 10.0).abs() < 1e-3, "still rotated by its own 90 degrees");
+        assert_eq!(e.next_change, NextChange::Never);
+        assert!(!e.incomplete, "a missing value does not hold the frame back");
+    }
+
+    #[test]
+    fn bound_groups_move_what_masks_read_too() {
+        let scene = data_scene(
+            r##"{ "id": 1, "transform": { "position": [0, 0] }, "bindings": [{ "target": "x", "source": "ram.percent" }],
+                  "content": { "type": "group", "children": [2] } },
+               { "id": 2, "visible": false, "transform": { "anchor": [0, 0] }, "content": { "type": "solid", "size": [10, 10], "color": "#ffffff" } },
+               { "id": 3, "content": { "type": "solid", "size": [10, 10], "color": "#ffffff" },
+                 "masks": [{ "source": { "layer": { "node": 2 } } }] }"##,
+            "[1, 3]",
+        );
+        let live = Live::new(&scene, vec![("ram.percent", Value::Number(40.0), NextChange::Never)]);
+        let e = evaluate(&scene, 0.0, &identity_view(), &live);
+        let masked = e.snapshot.items.iter().find_map(|i| if let DrawItem::Masked { masks, .. } = i { Some(masks) } else { None }).unwrap();
+        let MaskSource::Layer { items, .. } = &masked[0].source else { panic!() };
+        let [DrawItem::Quad(q)] = &items[..] else { panic!("{items:?}") };
+        assert!((q.transform.0.z_axis.x - 40.0).abs() < 1e-4, "the matte follows its bound group: {:?}", q.transform);
+    }
+
+    #[test]
+    fn templates_fill_text_and_show_dashes_for_missing_values() {
+        let scene = data_scene(
+            r##"{ "id": 1, "content": { "type": "text", "size": 20,
+                  "text": "{time.hour:02}:{time.minute:02} {cpu.total:.0}% {weather.condition:upper} {weather.temperature:.1} {{ok}}" } },
+               { "id": 2, "content": { "type": "text", "size": 20, "text": "plain {{braces}}" } },
+               { "id": 3, "content": { "type": "text", "size": 20, "text": "{time:%H:%M}" } }"##,
+            "[1, 2, 3]",
+        );
+        let live = Live::new(
+            &scene,
+            vec![
+                ("time.hour", Value::Number(7.0), NextChange::At(60.0)),
+                ("time.minute", Value::Number(5.0), NextChange::At(60.0)),
+                ("cpu.total", Value::Number(37.4), NextChange::Never),
+                ("weather.condition", Value::text("Partly cloudy"), NextChange::Never),
+                ("time.%H:%M", Value::text("07:05"), NextChange::At(60.0)),
+            ],
+        );
+        let e = evaluate(&scene, 0.0, &identity_view(), &live);
+        assert!(e.incomplete, "there is no text engine here");
+        assert_eq!(*live.laid_out.borrow(), vec!["07:05 37% PARTLY CLOUDY -- {ok}", "plain {braces}", "07:05"]);
+        assert_eq!(e.next_change, NextChange::At(60.0));
+    }
+
+    #[test]
+    fn sweep_masks_follow_their_bindings_in_radians() {
+        let scene = data_scene(
+            r##"{ "id": 1, "content": { "type": "solid", "size": [10, 10], "color": "#ffffff" },
+                  "bindings": [{ "target": "sweep", "mask": 0, "source": "cpu.total", "map": { "from": [0, 100], "to": [0, 360] } },
+                               { "target": "mask_opacity", "mask": 0, "source": "ram.percent", "map": { "from": [0, 100], "to": [0, 1] } }],
+                  "masks": [{ "source": { "gradient": { "kind": "sweep", "from": [5, 5], "to": [90, 10] } } }] }"##,
+            "[1]",
+        );
+        let live = Live::new(
+            &scene,
+            vec![("cpu.total", Value::Number(25.0), NextChange::Never), ("ram.percent", Value::Number(50.0), NextChange::Never)],
+        );
+        let e = evaluate(&scene, 0.0, &identity_view(), &live);
+        let [DrawItem::Masked { masks, .. }] = &e.snapshot.items[..] else { panic!("{:?}", e.snapshot.items) };
+        let MaskSource::Gradient { kind, to, .. } = &masks[0].source else { panic!() };
+        assert_eq!(*kind, GradientKind::Sweep);
+        assert!((to.x - std::f32::consts::FRAC_PI_2).abs() < 1e-5, "start 90 degrees: {to}");
+        assert!((to.y - std::f32::consts::FRAC_PI_2).abs() < 1e-5, "25% of a turn: {to}");
+        assert_eq!(masks[0].opacity, 0.5);
+
+        // Out of range values stay on the dial.
+        let live = Live::new(&scene, vec![("cpu.total", Value::Number(400.0), NextChange::Never)]);
+        let e = evaluate(&scene, 0.0, &identity_view(), &live);
+        let [DrawItem::Masked { masks, .. }] = &e.snapshot.items[..] else { panic!() };
+        let MaskSource::Gradient { to, .. } = &masks[0].source else { panic!() };
+        assert!((to.y - std::f32::consts::TAU).abs() < 1e-5);
     }
 }

@@ -16,6 +16,7 @@ walrus-render = { path = "crates/walrus-render" }
 walrus-media = { path = "crates/walrus-media" }
 walrus-platform = { path = "crates/walrus-platform" }
 walrus-text = { path = "crates/walrus-text" }
+walrus-widgets = { path = "crates/walrus-widgets" }
 
 wgpu = { version = "31", default-features = false, features = ["dx12", "wgsl"] }
 windows = "0.62"

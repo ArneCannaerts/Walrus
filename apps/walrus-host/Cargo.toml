@@ -14,6 +14,7 @@ walrus-render.workspace = true
 walrus-text.workspace = true
 walrus-media.workspace = true
 walrus-platform.workspace = true
+walrus-widgets.workspace = true
 wgpu.workspace = true
 crossbeam-channel.workspace = true
 serde.workspace = true

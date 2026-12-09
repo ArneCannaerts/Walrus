@@ -27,12 +27,16 @@ use walrus_text::{TextLayout, TextStyle};
 
 const BATCH: usize = 60;
 
-struct Loaded {
+struct Loaded<'a> {
+    scene: &'a CompiledScene,
     sizes: Vec<Option<glam::Vec2>>,
     text: Option<RefCell<TextEngine>>,
+    /// Live values: the clock runs with scene time, the rest are samples.
+    live: RefCell<walrus_widgets::Preview>,
+    start: f64,
 }
 
-impl Resources for Loaded {
+impl Resources for Loaded<'_> {
     fn image(&self, asset: u32) -> Option<Texture> {
         let size = (*self.sizes.get(asset as usize)?)?;
         Some(Texture { key: TextureKey(asset as u64), source_size: size })
@@ -45,6 +49,11 @@ impl Resources for Loaded {
     }
     fn text_layout(&self, text: &str, style: &TextStyle) -> Option<Arc<TextLayout>> {
         Some(self.text.as_ref()?.borrow_mut().layout(text, style))
+    }
+    fn input(&self, input: u32, time: f64) -> Option<(walrus_scene::bind::Value, NextChange)> {
+        let mut live = self.live.borrow_mut();
+        live.set_time(self.start + time);
+        live.value(self.scene, input).map(|v| (v, NextChange::Never))
     }
 }
 
@@ -92,7 +101,9 @@ fn main() {
         }
         println!("font styles ranked in {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
     }
-    let resources = Loaded { sizes, text: text.map(RefCell::new) };
+    let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let resources =
+        Loaded { scene: &scene, sizes, text: text.map(RefCell::new), live: RefCell::new(walrus_widgets::Preview::at(0)), start };
     // Prepares the glyphs a frame needs (the host does this before encoding).
     let prepare = |textures: &mut TextureStore, items: &[walrus_render::DrawItem]| {
         if let Some(engine) = &resources.text {

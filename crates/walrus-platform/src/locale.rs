@@ -51,6 +51,14 @@ fn info(locale: &[u16], kind: u32) -> Option<String> {
     (n > 1).then(|| wide_to_string(&buf))
 }
 
+/// The user's locale as a BCP-47 tag (`nl-BE`), if Windows says.
+pub fn user_locale_tag() -> Option<String> {
+    let mut buf = [0u16; 85];
+    // SAFETY: `buf` is a valid output buffer of LOCALE_NAME_MAX_LENGTH (85) wide characters.
+    let n = unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut buf) };
+    (n > 1).then(|| wide_to_string(&buf))
+}
+
 /// The names for `locale` (a BCP-47 tag such as `nl-BE`), or for the
 /// user's display language when `None`. `None` if Windows does not know the
 /// locale.

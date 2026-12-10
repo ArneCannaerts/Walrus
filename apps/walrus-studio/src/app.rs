@@ -9,6 +9,7 @@ use walrus_config::Config;
 use walrus_config::edit::Target;
 use walrus_config::profiles::{self, Profile};
 use walrus_core::MonitorInfo;
+use walrus_i18n::{t, tf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -46,6 +47,10 @@ pub struct App {
     pub editor: Option<crate::editor_page::Session>,
     pub editor_ui: crate::editor_page::Fields,
     pub ctx: egui::Context,
+    /// The interface size and contrast now applied.
+    look: (f32, bool),
+    /// A newer version, if a check found one.
+    pub update: Option<crate::update::Found>,
     jobs: (crossbeam_channel::Sender<crate::editor_page::JobResult>, crossbeam_channel::Receiver<crate::editor_page::JobResult>),
     /// The picture Windows shows as its own wallpaper, for monitors that have not been given one.
     pub windows_wallpaper: Option<PathBuf>,
@@ -66,6 +71,8 @@ impl App {
             Some(dir) => Paths::in_folder(&dir),
             None => Paths::new(config),
         };
+        walrus_diag::Reporter { program: "walrus-studio", version: env!("CARGO_PKG_VERSION"), dir: paths.crashes.clone(), log: None }
+            .install();
         let ctx = cc.egui_ctx.clone();
         let repaint = {
             let ctx = ctx.clone();
@@ -97,12 +104,16 @@ impl App {
             jobs: crossbeam_channel::unbounded(),
             windows_wallpaper: walrus_platform::shell::current_wallpaper(),
             paths,
+            look: (1.0, false),
+            update: None,
             screenshot,
             frames: 0,
         };
         app.reload_config();
         app.rescan();
-        style(&ctx);
+        style(&ctx, &app.studio);
+        app.look = (app.studio.ui_scale(), app.studio.high_contrast);
+        app.check_for_updates(false);
         if let Some((folder, select)) = edit {
             crate::editor_page::open(&mut app, &folder);
             if let Some(s) = &mut app.editor {
@@ -129,6 +140,21 @@ impl App {
             }
         }
         self.profiles = profiles::list(&profiles::dir_of(&self.paths.settings));
+        walrus_i18n::set(self.config.ui.language.resolve(walrus_platform::locale::user_locale_tag().as_deref()));
+    }
+
+    /// Looks for a newer version on a thread of its own. Without `manual`
+    /// (the studio starting) it only runs when the user turned it on, an
+    /// address is set and the last check was more than a day ago.
+    pub fn check_for_updates(&mut self, manual: bool) {
+        let url = self.studio.update_url.trim().to_owned();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if url.is_empty() || !(manual || (self.studio.check_updates && now.saturating_sub(self.studio.last_update_check) > 86_400)) {
+            return;
+        }
+        self.studio.last_update_check = now;
+        self.studio.save(&self.paths.state);
+        self.spawn_job(move || crate::editor_page::JobResult::Update { manual, result: crate::update::check(&url) });
     }
 
     pub fn rescan(&mut self) {
@@ -212,8 +238,22 @@ impl App {
     }
 }
 
-fn style(ctx: &egui::Context) {
-    ctx.set_visuals(egui::Visuals::dark());
+/// Colours, spacing and size; `studio` holds what the user chose in Settings.
+fn style(ctx: &egui::Context, studio: &StudioState) {
+    ctx.set_zoom_factor(studio.ui_scale());
+    let mut visuals = egui::Visuals::dark();
+    if studio.high_contrast {
+        visuals.override_text_color = Some(egui::Color32::WHITE);
+        visuals.panel_fill = egui::Color32::BLACK;
+        visuals.extreme_bg_color = egui::Color32::BLACK;
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(190));
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(190));
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(2.0, egui::Color32::WHITE);
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0, egui::Color32::WHITE);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(0, 90, 160);
+        visuals.selection.stroke = egui::Stroke::new(2.0, egui::Color32::WHITE);
+    }
+    ctx.set_visuals(visuals);
     ctx.global_style_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
@@ -222,6 +262,10 @@ fn style(ctx: &egui::Context) {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.look != (self.studio.ui_scale(), self.studio.high_contrast) {
+            style(ctx, &self.studio);
+            self.look = (self.studio.ui_scale(), self.studio.high_contrast);
+        }
         self.drain_host();
         while let Ok(job) = self.jobs.1.try_recv() {
             crate::editor_page::handle_job(self, job);
@@ -266,15 +310,22 @@ impl eframe::App for App {
             ui.heading("Walrus");
             ui.add_space(8.0);
             for (page, label) in [(Page::Monitors, "Monitors"), (Page::Library, "Library"), (Page::Settings, "Settings")] {
-                if ui.selectable_label(self.page == page, label).clicked() {
+                if ui.selectable_label(self.page == page, t(label)).clicked() {
                     self.page = page;
                 }
             }
-            if self.editor.is_some() && ui.selectable_label(self.page == Page::Editor, "Editor").clicked() {
+            if self.editor.is_some() && ui.selectable_label(self.page == Page::Editor, t("Editor")).clicked() {
                 self.page = Page::Editor;
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 ui.add_space(8.0);
+                if let Some(found) = self.update.clone() {
+                    let r = ui.link(tf("Version {} is available", &[&found.version])).on_hover_text(found.notes.clone());
+                    if r.clicked() {
+                        let _ = walrus_platform::shell::open(std::path::Path::new(&found.page));
+                    }
+                    ui.add_space(8.0);
+                }
                 host_summary(self, ui);
             });
         });
@@ -288,8 +339,8 @@ impl eframe::App for App {
         });
         egui::CentralPanel::default().show(ui, |ui| {
             if let Some(problem) = self.config_problem.clone() {
-                ui.colored_label(egui::Color32::from_rgb(240, 120, 110), format!("The settings file could not be read: {problem}"));
-                ui.label("The studio will not change it until it is fixed. You can open it from Settings.");
+                ui.colored_label(egui::Color32::from_rgb(240, 120, 110), tf("The settings file could not be read: {}", &[&problem]));
+                ui.label(t("The studio will not change it until it is fixed. You can open it from Settings."));
                 ui.separator();
             }
             match self.page {
@@ -306,37 +357,37 @@ impl eframe::App for App {
 fn host_summary(app: &mut App, ui: &mut egui::Ui) {
     match app.host_state.clone() {
         HostState::Unknown => {
-            ui.weak("Looking for the host…");
+            ui.weak(t("Looking for the host…"));
         }
         HostState::NotRunning => {
-            ui.colored_label(egui::Color32::from_rgb(240, 190, 110), "The host is not running");
-            ui.weak("Wallpapers are not shown.");
-            if ui.button("Start the host").clicked() {
+            ui.colored_label(egui::Color32::from_rgb(240, 190, 110), t("The host is not running"));
+            ui.weak(t("Wallpapers are not shown."));
+            if ui.button(t("Start the host")).clicked() {
                 app.host.send(Command::Start);
             }
         }
         HostState::Trouble(message) => {
-            ui.colored_label(egui::Color32::from_rgb(240, 120, 110), "Trouble talking to the host");
+            ui.colored_label(egui::Color32::from_rgb(240, 120, 110), t("Trouble talking to the host"));
             ui.weak(message);
-            if ui.button("Try again").clicked() {
+            if ui.button(t("Try again")).clicked() {
                 app.host.send(Command::Refresh);
             }
         }
         HostState::Running(status) => {
             if let Some(why) = &status.held_back {
-                ui.colored_label(egui::Color32::from_rgb(240, 190, 110), format!("Paused: {why}"));
+                ui.colored_label(egui::Color32::from_rgb(240, 190, 110), tf("Paused: {}", &[why]));
             } else if status.paused {
-                ui.colored_label(egui::Color32::from_rgb(240, 190, 110), "Paused");
+                ui.colored_label(egui::Color32::from_rgb(240, 190, 110), t("Paused"));
             } else {
-                ui.colored_label(egui::Color32::from_rgb(130, 210, 140), "The host is running");
+                ui.colored_label(egui::Color32::from_rgb(130, 210, 140), t("The host is running"));
             }
             if let Some(profile) = &status.profile {
-                ui.weak(format!("Profile: {profile}"));
+                ui.weak(tf("Profile: {}", &[profile]));
             }
             if let Some(error) = &status.config_error {
-                ui.colored_label(egui::Color32::from_rgb(240, 120, 110), format!("Settings not applied: {error}"));
+                ui.colored_label(egui::Color32::from_rgb(240, 120, 110), tf("Settings not applied: {}", &[error]));
             }
-            let label = if status.paused { "Resume" } else { "Pause" };
+            let label = if status.paused { t("Resume") } else { t("Pause") };
             if ui.button(label).clicked() {
                 app.host.send(Command::SetPaused(!status.paused));
             }

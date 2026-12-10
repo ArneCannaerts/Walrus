@@ -11,9 +11,26 @@ pub struct StudioState {
     pub folders: Vec<PathBuf>,
     /// Single files and scene folders added without their folder.
     pub files: Vec<PathBuf>,
+    /// Interface size, 1.0 = normal. Chosen in Settings.
+    pub scale: Option<f32>,
+    /// Stronger text and outlines.
+    pub high_contrast: bool,
+    /// Look for a newer version when the studio starts (at most once a day).
+    pub check_updates: bool,
+    /// Where the small file describing the latest version is.
+    pub update_url: String,
+    /// When the last check ran, seconds since 1970.
+    pub last_update_check: u64,
 }
 
 impl StudioState {
+    /// Interface size limits offered in Settings.
+    pub const SCALE: std::ops::RangeInclusive<f32> = 0.8..=2.0;
+
+    pub fn ui_scale(&self) -> f32 {
+        self.scale.unwrap_or(1.0).clamp(*Self::SCALE.start(), *Self::SCALE.end())
+    }
+
     pub fn load(file: &Path) -> StudioState {
         std::fs::read_to_string(file).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
     }
@@ -47,6 +64,8 @@ pub struct Paths {
     pub settings: PathBuf,
     pub state: PathBuf,
     pub library: PathBuf,
+    /// Where crash reports of the host and the studio are written.
+    pub crashes: PathBuf,
 }
 
 impl Paths {
@@ -56,12 +75,18 @@ impl Paths {
             settings: settings.unwrap_or_else(|| roaming.join(walrus_config::FILE_NAME)),
             state: roaming.join("studio.toml"),
             library: roaming.join("library"),
+            crashes: walrus_platform::shell::local_app_data().unwrap_or_else(|_| PathBuf::from(".")).join("Walrus").join("crashes"),
         }
     }
 
     /// Everything inside `dir`, for trying the studio without touching the real settings.
     pub fn in_folder(dir: &Path) -> Paths {
-        Paths { settings: dir.join(walrus_config::FILE_NAME), state: dir.join("studio.toml"), library: dir.join("library") }
+        Paths {
+            settings: dir.join(walrus_config::FILE_NAME),
+            state: dir.join("studio.toml"),
+            library: dir.join("library"),
+            crashes: dir.join("crashes"),
+        }
     }
 
     pub fn config_dir(&self) -> &Path {

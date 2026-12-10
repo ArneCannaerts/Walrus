@@ -31,6 +31,7 @@ pub enum JobResult {
     Exported(Result<PathBuf, String>),
     Imported(Result<PathBuf, String>),
     Asset { scene: PathBuf, at: Vec2, result: Result<String, String> },
+    Update { manual: bool, result: Result<Option<crate::update::Found>, String> },
 }
 
 #[derive(Default)]
@@ -251,6 +252,16 @@ pub fn import_packages(app: &mut App, files: Vec<PathBuf>) {
 
 pub fn handle_job(app: &mut App, job: JobResult) {
     match job {
+        JobResult::Update { manual, result } => match result {
+            Ok(found) => {
+                if manual && found.is_none() {
+                    app.say(walrus_i18n::t("This is the newest version."), false);
+                }
+                app.update = found;
+            }
+            Err(e) if manual => app.say(e, true),
+            Err(_) => {}
+        },
         JobResult::Exported(Ok(file)) => app.say(format!("Exported {}", file.display()), false),
         JobResult::Exported(Err(e)) => app.say(format!("Could not export: {e}"), true),
         JobResult::Imported(Ok(folder)) => {
@@ -674,6 +685,9 @@ fn layers(s: &mut Session, ui: &mut egui::Ui, problems: &mut Vec<String>) {
             let selected = s.editor.selection.contains(&row.id);
             let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::click_and_drag());
             drop_rects.push((rect, row.id, row.is_group));
+            // The row is drawn by hand, so tell screen readers what it is.
+            let row_name = editor_props::label_of(&node);
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &row_name));
             if selected {
                 ui.painter().rect_filled(rect, 3.0, egui::Color32::from_rgba_unmultiplied(76, 201, 240, 50));
             } else if response.hovered() {
@@ -750,6 +764,8 @@ fn layers(s: &mut Session, ui: &mut egui::Ui, problems: &mut Vec<String>) {
             } else {
                 ui.painter().rect_stroke(lock_box, 1.5, egui::Stroke::new(1.5, lock_color), egui::StrokeKind::Inside);
             }
+            eye_r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, node.visible, format!("Visible: {label}")));
+            lock_r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, node.locked, format!("Locked: {label}")));
             if eye_r.clicked() {
                 actions.push(LayerAction::Visible(row.id, !node.visible));
             } else if lock_r.clicked() {
@@ -1041,6 +1057,9 @@ fn handle_positions(corners: [Vec2; 4], view: &View) -> ([egui::Pos2; 4], egui::
 fn canvas(s: &mut Session, ui: &mut egui::Ui, problems: &mut Vec<String>) {
     let rect = ui.available_rect_before_wrap();
     let response = ui.interact(rect, ui.scope_id().with("canvas"), egui::Sense::click_and_drag());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Canvas, true, "Scene canvas: drag a layer to move it, arrow keys nudge the selection")
+    });
     let doc_canvas = s.editor.doc.canvas;
     let (cw, ch) = (doc_canvas.width as f32, doc_canvas.height as f32);
 

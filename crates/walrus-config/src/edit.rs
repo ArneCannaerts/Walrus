@@ -234,6 +234,10 @@ impl Config {
         Ok(())
     }
 
+    pub fn set_language(&mut self, language: walrus_i18n::Language) {
+        self.ui.language = language;
+    }
+
     /// Drops entries that say nothing (a monitor that was only touched).
     fn prune_monitors(&mut self) {
         self.monitors
@@ -376,6 +380,20 @@ mod tests {
         assert!(std::fs::read_to_string(dir.join("settings.toml.bak")).unwrap().contains("my notes"));
         assert_eq!(Config::load_for_editing(&file).unwrap(), c);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_language_is_saved_only_when_it_is_not_the_default() {
+        use walrus_i18n::Language;
+        assert!(!Config::default().to_toml().contains("[ui]"));
+        let mut c = Config::default();
+        c.set_language(Language::Dutch);
+        let text = c.to_toml();
+        assert!(text.contains("[ui]") && text.contains("language = \"dutch\""), "{text}");
+        assert_eq!(Config::parse(&text, Path::new("/x")).unwrap().ui.language, Language::Dutch);
+        assert!(Config::parse("[ui]
+language = \"klingon\"
+", Path::new("/x")).is_err());
     }
 
     #[test]

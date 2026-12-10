@@ -52,3 +52,17 @@ A small **benchmark harness** (`tools/bench`) runs reference scenes (static imag
 - Static image, any number of monitors: ~0% CPU averaged over a minute, under 1 wakeup per second, under 60 MB RAM.
 - Clock-only widget scene: one wake per second (or minute), under 0.5% CPU.
 - 4K H.264 video on the hardware path: dominated by the GPU's video engine, low single-digit CPU %.
+
+## Template scenes on the real GPU (2026-12-10, M10 pass)
+
+`scene_cost` at 1920x1080, 240 frames, the editor's templates (`cargo run -p walrus-editor --example dump_templates`), AMD RX 5700 XT, release build:
+
+| Template | CPU ms/frame | GPU ms/frame | Layer memory | Glyph atlas |
+| --- | --- | --- | --- | --- |
+| Blank | 0.013 | 0.045 | 0 | 0 |
+| Digital clock | 0.039 | 0.046 | 0 | 0.3 MB |
+| Analog clock | 0.402 | 0.354 | 4.0 MB | 0 |
+| Ring clock | 0.380 | 0.432 | 6.1 MB | 0.3 MB |
+| System monitor | 0.271 | 0.252 | 1.4 MB | 0.3 MB |
+
+All are far inside a 16.7 ms frame; a scene is only redrawn when the evaluator says something changes (`NextChange`), so a clock does not cost 60 frames a second. The first system-monitor frame ranks fonts for 19.5 ms (off the render thread in the host, see M5). Host process memory with a scene shown is unchanged by M10 (the open question about the ~200 MB private figure stands).

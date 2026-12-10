@@ -110,6 +110,13 @@ fn run(options: Options) -> anyhow::Result<()> {
     let local = shell::local_app_data()?.join("Walrus");
     let log_dir = local.join("logs");
     init_logging(&log_dir, options.log_level.as_deref().unwrap_or("info"))?;
+    walrus_diag::Reporter {
+        program: "walrus-host",
+        version: env!("CARGO_PKG_VERSION"),
+        dir: local.join("crashes"),
+        log: Some(log_dir.join("host.log")),
+    }
+    .install();
     tracing::info!("Walrus {} starting; settings: {}", env!("CARGO_PKG_VERSION"), config_file.display());
 
     let Some(_instance) = shell::SingleInstance::acquire("Walrus.Host").context("single-instance check failed")? else {

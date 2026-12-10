@@ -28,9 +28,33 @@ use windows::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DEL
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
+/// The words in the tray menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayLabels {
+    pub pause: String,
+    pub resume: String,
+    pub reload: String,
+    pub open_config: String,
+    pub quit: String,
+}
+
+impl Default for TrayLabels {
+    fn default() -> Self {
+        Self {
+            pause: "Pause".into(),
+            resume: "Resume".into(),
+            reload: "Reload configuration".into(),
+            open_config: "Open configuration folder".into(),
+            quit: "Quit Walrus".into(),
+        }
+    }
+}
+
 /// Requests from the engine to the platform thread.
 #[derive(Debug)]
 pub enum PlatformCommand {
+    /// Change the words in the tray menu (the language was changed).
+    SetTrayLabels(TrayLabels),
     /// Make the set of output windows match these monitors (create, move, destroy).
     /// Answered with [`PlatformEvent::OutputsReady`] or [`PlatformEvent::DesktopUnavailable`].
     SyncOutputs(Vec<MonitorInfo>),
@@ -255,6 +279,7 @@ struct Service {
     tracking: bool,
     power_notifications: Vec<HPOWERNOTIFY>,
     tray: bool,
+    labels: TrayLabels,
     paused: bool,
     running: bool,
 }
@@ -326,6 +351,7 @@ impl Service {
                 tracking: false,
                 power_notifications,
                 tray,
+                labels: TrayLabels::default(),
                 paused: false,
                 running: true,
             };
@@ -455,6 +481,7 @@ impl Service {
                 self.sync_outputs(monitors);
             }
             PlatformCommand::SetPaused(p) => self.paused = p,
+            PlatformCommand::SetTrayLabels(labels) => self.labels = labels,
             PlatformCommand::TrackVisibility(on) => self.set_tracking(on),
             PlatformCommand::Shutdown => {
                 self.running = false;
@@ -750,12 +777,13 @@ impl Service {
         // SAFETY: popup menu owned and destroyed here; TPM_RETURNCMD returns the choice directly.
         let choice = unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
-            let pause = if self.paused { w!("Resume") } else { w!("Pause") };
-            let _ = AppendMenuW(menu, MF_STRING, MENU_PAUSE, pause);
-            let _ = AppendMenuW(menu, MF_STRING, MENU_RELOAD, w!("Reload configuration"));
-            let _ = AppendMenuW(menu, MF_STRING, MENU_CONFIG, w!("Open configuration folder"));
+            let pause = wide(if self.paused { &self.labels.resume } else { &self.labels.pause });
+            let (reload, config, quit) = (wide(&self.labels.reload), wide(&self.labels.open_config), wide(&self.labels.quit));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_PAUSE, PCWSTR(pause.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_RELOAD, PCWSTR(reload.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_CONFIG, PCWSTR(config.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit Walrus"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, PCWSTR(quit.as_ptr()));
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             // Required so the menu closes when clicking elsewhere.

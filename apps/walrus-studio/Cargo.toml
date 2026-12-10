@@ -17,11 +17,14 @@ walrus-scene.workspace = true
 walrus-render.workspace = true
 walrus-widgets.workspace = true
 walrus-config.workspace = true
+walrus-diag.workspace = true
+walrus-i18n.workspace = true
+serde_json.workspace = true
 walrus-ipc.workspace = true
 walrus-platform.workspace = true
 walrus-text.workspace = true
 walrus-editor.workspace = true
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
 rfd = { version = "0.18", default-features = false }
 wgpu.workspace = true
 image.workspace = true

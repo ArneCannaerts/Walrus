@@ -153,6 +153,7 @@ pub struct Engine {
     /// Set when the monitors now hang off another GPU (e.g. a docked laptop).
     change_gpu: bool,
     user_paused: bool,
+    tray_labels: walrus_platform::TrayLabels,
     on_battery: bool,
     battery_saver: bool,
     display_off: bool,
@@ -226,6 +227,7 @@ impl Engine {
             tracking_visibility: false,
             change_gpu: false,
             user_paused: false,
+            tray_labels: walrus_platform::TrayLabels::default(),
             on_battery: false,
             battery_saver: false,
             display_off: false,
@@ -662,7 +664,25 @@ impl Engine {
 
     /// Resolves each output's wallpaper, loads the scenes and images they
     /// need, and turns window tracking on while anything animates.
+    /// Sets the language from the settings and puts it in the tray menu.
+    fn apply_language(&mut self) {
+        use walrus_i18n::t;
+        walrus_i18n::set(self.config.ui.language.resolve(walrus_platform::locale::user_locale_tag().as_deref()));
+        let labels = walrus_platform::TrayLabels {
+            pause: t("Pause").into(),
+            resume: t("Resume").into(),
+            reload: t("Reload configuration").into(),
+            open_config: t("Open configuration folder").into(),
+            quit: t("Quit Walrus").into(),
+        };
+        if labels != self.tray_labels {
+            let _ = self.platform().send(PlatformCommand::SetTrayLabels(labels.clone()));
+            self.tray_labels = labels;
+        }
+    }
+
     fn apply_config(&mut self) {
+        self.apply_language();
         // Settings may change what counts as covered.
         let covered_pauses = !self.options.ignore_occlusion && self.config.behavior.pause_when_covered;
         for o in &mut self.outputs {

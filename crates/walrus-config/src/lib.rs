@@ -49,6 +49,9 @@ pub struct Config {
     /// When animation pauses and how fast it may run.
     #[serde(default, skip_serializing_if = "Behavior::is_default")]
     pub behavior: Behavior,
+    /// The language of the studio and the tray menu.
+    #[serde(default, skip_serializing_if = "UiSettings::is_default")]
+    pub ui: UiSettings,
     /// Set in files kept in the profiles folder: which monitors they are for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileInfo>,
@@ -68,6 +71,19 @@ pub struct Behavior {
     /// Most frames per second for continuous animation (monitors with a
     /// lower refresh rate go lower still).
     pub max_fps: u32,
+}
+
+/// How the programs talk to the user.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UiSettings {
+    pub language: walrus_i18n::Language,
+}
+
+impl UiSettings {
+    fn is_default(&self) -> bool {
+        *self == UiSettings::default()
+    }
 }
 
 /// Limits of [`Behavior::max_fps`].
@@ -111,6 +127,7 @@ impl Default for Config {
             groups: Vec::new(),
             monitors: Vec::new(),
             behavior: Behavior::default(),
+            ui: UiSettings::default(),
             profile: None,
         }
     }
@@ -575,6 +592,11 @@ background = "#000000"   # shown around `contain` and `center`
 # pause_on_battery_saver = true   # pause while Windows' battery saver is on
 # pause_when_covered = true       # pause while a window covers the wallpaper
 # max_fps = 60                    # 5 to 240
+#
+# The language of the studio and the tray menu (auto follows Windows):
+#
+# [ui]
+# language = "auto"               # auto | english | dutch
 #
 # Other settings files in the `profiles` folder next to this one take over
 # while exactly the monitors they name are connected (see Walrus Studio).

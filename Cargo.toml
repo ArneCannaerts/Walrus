@@ -20,6 +20,8 @@ walrus-widgets = { path = "crates/walrus-widgets" }
 walrus-config = { path = "crates/walrus-config" }
 walrus-ipc = { path = "crates/walrus-ipc" }
 walrus-editor = { path = "crates/walrus-editor" }
+walrus-diag = { path = "crates/walrus-diag" }
+walrus-i18n = { path = "crates/walrus-i18n" }
 
 wgpu = { version = "31", default-features = false, features = ["dx12", "wgsl"] }
 windows = "0.62"

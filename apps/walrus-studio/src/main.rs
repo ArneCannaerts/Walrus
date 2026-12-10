@@ -16,6 +16,7 @@ mod settings_page;
 mod state;
 mod thumbs;
 mod ui_util;
+mod update;
 
 use eframe::egui;
 

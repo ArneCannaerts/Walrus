@@ -20,6 +20,7 @@ walrus-config.workspace = true
 walrus-ipc.workspace = true
 walrus-platform.workspace = true
 walrus-text.workspace = true
+walrus-editor.workspace = true
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
 rfd = { version = "0.18", default-features = false }
 wgpu.workspace = true

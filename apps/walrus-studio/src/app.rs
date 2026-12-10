@@ -15,6 +15,8 @@ pub enum Page {
     Monitors,
     Library,
     Settings,
+    /// The scene editor; only reachable while a scene is open.
+    Editor,
 }
 
 pub struct App {
@@ -40,6 +42,11 @@ pub struct App {
     pub ui: crate::settings_page::Fields,
     pub library_ui: crate::library_page::Fields,
     pub mon: crate::monitors_page::Fields,
+    /// The scene being edited, if any.
+    pub editor: Option<crate::editor_page::Session>,
+    pub editor_ui: crate::editor_page::Fields,
+    pub ctx: egui::Context,
+    jobs: (crossbeam_channel::Sender<crate::editor_page::JobResult>, crossbeam_channel::Receiver<crate::editor_page::JobResult>),
     /// The picture Windows shows as its own wallpaper, for monitors that have not been given one.
     pub windows_wallpaper: Option<PathBuf>,
     screenshot: Option<PathBuf>,
@@ -52,6 +59,7 @@ impl App {
         config: Option<PathBuf>,
         sandbox: Option<PathBuf>,
         page: Page,
+        edit: Option<(PathBuf, Vec<u32>)>,
         screenshot: Option<PathBuf>,
     ) -> App {
         let paths = match sandbox {
@@ -83,6 +91,10 @@ impl App {
             ui: Default::default(),
             library_ui: Default::default(),
             mon: Default::default(),
+            editor: None,
+            editor_ui: Default::default(),
+            ctx: ctx.clone(),
+            jobs: crossbeam_channel::unbounded(),
             windows_wallpaper: walrus_platform::shell::current_wallpaper(),
             paths,
             screenshot,
@@ -91,6 +103,13 @@ impl App {
         app.reload_config();
         app.rescan();
         style(&ctx);
+        if let Some((folder, select)) = edit {
+            crate::editor_page::open(&mut app, &folder);
+            if let Some(s) = &mut app.editor {
+                s.editor.selection =
+                    select.into_iter().map(walrus_scene::document::NodeId).filter(|id| s.editor.doc.node(*id).is_some()).collect();
+            }
+        }
         app
     }
 
@@ -114,6 +133,17 @@ impl App {
 
     pub fn rescan(&mut self) {
         self.items = library::scan(&self.studio, &self.paths.library);
+    }
+
+    /// Runs `work` on a thread of its own; its result comes back to the
+    /// window thread, which handles it on the next frame.
+    pub fn spawn_job(&self, work: impl FnOnce() -> crate::editor_page::JobResult + Send + 'static) {
+        let (tx, ctx) = (self.jobs.0.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let result = work();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
     }
 
     pub fn save_studio(&self) {
@@ -193,6 +223,9 @@ fn style(ctx: &egui::Context) {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_host();
+        while let Ok(job) = self.jobs.1.try_recv() {
+            crate::editor_page::handle_job(self, job);
+        }
         if let Some((_, _, at)) = &self.toast
             && at.elapsed() > Duration::from_secs(6)
         {
@@ -201,11 +234,21 @@ impl eframe::App for App {
         // Files dropped on the window join the library.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
         if !dropped.is_empty() {
-            crate::library_page::add_paths(self, dropped);
+            if self.page == Page::Editor {
+                crate::editor_page::drop_files(self, dropped);
+            } else {
+                crate::library_page::add_paths(self, dropped);
+            }
         }
+        // A minimized window has nothing to read back (and the read panics), so wait for it to be shown.
+        let shown = ctx
+            .input(|i| i.viewport().minimized != Some(true) && i.viewport().inner_rect.is_none_or(|r| r.width() > 1.0 && r.height() > 1.0));
         if let Some(path) = self.screenshot.clone() {
-            self.frames += 1;
-            if self.frames == 40 {
+            if shown {
+                self.frames += 1;
+            }
+            // The editor's picture is drawn on a thread of its own and takes a moment the first time.
+            if self.frames == if self.editor.is_some() { 160 } else { 40 } {
                 let closer = ctx.clone();
                 ctx.request_screenshot(move |image| {
                     let [w, h] = image.resolution();
@@ -226,6 +269,9 @@ impl eframe::App for App {
                 if ui.selectable_label(self.page == page, label).clicked() {
                     self.page = page;
                 }
+            }
+            if self.editor.is_some() && ui.selectable_label(self.page == Page::Editor, "Editor").clicked() {
+                self.page = Page::Editor;
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 ui.add_space(8.0);
@@ -250,6 +296,7 @@ impl eframe::App for App {
                 Page::Monitors => crate::monitors_page::show(self, ui),
                 Page::Library => crate::library_page::show(self, ui),
                 Page::Settings => crate::settings_page::show(self, ui),
+                Page::Editor => crate::editor_page::show(self, ui),
             }
         });
     }

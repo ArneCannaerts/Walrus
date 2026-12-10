@@ -249,6 +249,24 @@ impl History {
         Ok(())
     }
 
+    /// Like [`apply`](Self::apply), but records nothing when the command
+    /// leaves the document exactly as it was (dropping a layer where it
+    /// already is), so undo never has a step that does nothing. Returns
+    /// whether anything changed.
+    pub fn apply_if_changed(&mut self, doc: &mut SceneDocument, cmd: Command) -> Result<bool, SceneError> {
+        let before = doc.clone();
+        let inverse = cmd.apply(doc)?;
+        if *doc == before {
+            return Ok(false);
+        }
+        self.undo.push(inverse);
+        if self.undo.len() > HISTORY_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        Ok(true)
+    }
+
     /// Returns false when there is nothing to undo.
     pub fn undo(&mut self, doc: &mut SceneDocument) -> Result<bool, SceneError> {
         let Some(cmd) = self.undo.pop() else { return Ok(false) };

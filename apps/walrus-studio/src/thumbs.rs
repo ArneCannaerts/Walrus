@@ -128,6 +128,10 @@ pub struct Previewer {
     fonts: Option<TextEngine>,
     /// Keeps the textures of different scenes apart.
     next_key: u64,
+    /// With a cache, pictures stay on the GPU between drawings (for the
+    /// editor, which redraws the same scene again and again); without,
+    /// they are dropped after each drawing.
+    cache: Option<HashMap<PathBuf, CachedPicture>>,
 }
 
 impl std::fmt::Debug for Previewer {
@@ -135,6 +139,9 @@ impl std::fmt::Debug for Previewer {
         f.debug_struct("Previewer").finish_non_exhaustive()
     }
 }
+
+/// A picture on the GPU: its texture, size and the file's time stamp when it was read.
+type CachedPicture = (TextureKey, glam::Vec2, Option<std::time::SystemTime>);
 
 struct Loaded<'a> {
     scene: &'a CompiledScene,
@@ -171,12 +178,53 @@ impl Previewer {
         let textures = TextureStore::new(&gpu.device);
         textures.init(&gpu.queue);
         let compositor = Compositor::new(&gpu.device, &textures);
-        Ok(Previewer { gpu, compositor, textures, fonts: None, next_key: 0 })
+        Ok(Previewer { gpu, compositor, textures, fonts: None, next_key: 0, cache: None })
+    }
+
+    /// A previewer that keeps pictures on the GPU between drawings.
+    pub fn with_cache() -> Result<Previewer, walrus_render::GpuError> {
+        let mut p = Previewer::new()?;
+        p.cache = Some(HashMap::new());
+        Ok(p)
     }
 
     /// The scene at about one second in, fitted to `size` as the host would
     /// (cover, centred), as sRGB RGBA8.
     pub fn render(&mut self, scene: &CompiledScene, size: SizeU) -> Result<Vec<u8>, String> {
+        self.render_at(scene, size, 1.0)
+    }
+
+    /// The size of the box each text node of `doc` draws, from the fonts
+    /// the previewer has (the system's, plus the scene's own once drawn).
+    pub fn text_sizes(&mut self, doc: &SceneDocument) -> HashMap<walrus_scene::document::NodeId, glam::Vec2> {
+        use walrus_scene::document::{Content, TextAlign};
+        let mut out = HashMap::new();
+        for n in &doc.nodes {
+            let Content::Text { text, family, weight, italic, size, align, width, line_height, .. } = &n.content else { continue };
+            let engine = self.fonts.get_or_insert_with(TextEngine::with_system_fonts);
+            let style = TextStyle {
+                family: family.clone(),
+                weight: *weight,
+                italic: *italic,
+                size: *size,
+                line_height: *line_height,
+                align: match align {
+                    TextAlign::Left => walrus_text::Align::Left,
+                    TextAlign::Center => walrus_text::Align::Center,
+                    TextAlign::Right => walrus_text::Align::Right,
+                },
+                wrap_width: *width,
+            };
+            out.insert(n.id, engine.layout(text, &style).size);
+        }
+        if let Some(engine) = &mut self.fonts {
+            engine.next_frame();
+        }
+        out
+    }
+
+    /// The scene at `time` seconds.
+    pub fn render_at(&mut self, scene: &CompiledScene, size: SizeU, time: f64) -> Result<Vec<u8>, String> {
         let mut keys = Vec::new();
         let mut textures = Vec::with_capacity(scene.assets.len());
         if scene.uses_text() && self.fonts.is_none() {
@@ -190,6 +238,14 @@ impl Previewer {
                 textures.push(None);
                 continue;
             }
+            let path = PathBuf::from(&a.path);
+            let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            if let Some((key, size, at)) = self.cache.as_ref().and_then(|c| c.get(&path)).copied()
+                && at == stamp
+            {
+                textures.push(Some((key, size)));
+                continue;
+            }
             // A picture that cannot be read leaves its spot empty rather than failing the preview.
             let Ok(img) = image::open(&a.path) else {
                 textures.push(None);
@@ -200,14 +256,21 @@ impl Previewer {
             let key = TextureKey(self.next_key);
             self.next_key += 1;
             self.textures.upload_rgba8(&self.gpu.device, &self.gpu.queue, key, s, img.as_raw());
-            keys.push(key);
+            match &mut self.cache {
+                Some(cache) => {
+                    if let Some((old, _, _)) = cache.insert(path, (key, s.as_vec2(), stamp)) {
+                        self.textures.remove(old);
+                    }
+                }
+                None => keys.push(key),
+            }
             textures.push(Some((key, s.as_vec2())));
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let text = if scene.uses_text() { self.fonts.as_mut() } else { None }.map(RefCell::new);
-        let resources = Loaded { scene, textures, text, live: RefCell::new(walrus_widgets::Preview::at(now as i64)), start: now };
+        let resources = Loaded { scene, textures, text, live: RefCell::new(walrus_widgets::Preview::at(now as i64)), start: now - time };
         let view = View::fit(scene.canvas, size, FitMode::Cover, FocalPoint::CENTER);
-        let mut snapshot = evaluate(scene, 1.0, &view, &resources).snapshot;
+        let mut snapshot = evaluate(scene, time, &view, &resources).snapshot;
         snapshot.size = size;
         if let Some(engine) = &resources.text {
             let mut engine = engine.borrow_mut();

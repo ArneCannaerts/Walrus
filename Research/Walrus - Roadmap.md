@@ -74,6 +74,7 @@ flowchart LR
 - **Challenges:** editor UX quality; undo for every command; large asset imports.
 - **Dependencies:** M3, M6.
 - **Verified by:** command/undo property tests (apply then undo returns identical scene); usability checklist on real compositions.
+- **Status (2026-12-10):** built: `walrus-editor` crate (Editor with undo gestures, geometry for gizmos and picking, property schema with keyframes, masks, `.walrus` packages, templates) and the studio editor page (canvas move/rotate/scale gizmos, layer tree with drag and drop, schema-driven properties, mask outlines with handles, widget browser, timeline with keyframes, import/export, templates, picture/video import). Verified by 29 crate tests including 12 seeded random edit sequences that undo to the start and redo to the end, plus 7 studio tests that play scripted pointer input into the real canvas code. Not yet: easing curves, editing several layers at once, snapping, hand editing of bindings. Preview uses WARP (decision in ADR 0010). Hand checklist: `docs/manual-tests-m7.md`. Host unchanged, so host memory is as at M6.
 
 ## M8: Effects, shaders and particles
 - **Builds:** per-layer effects (blur, shadow, glow, colour), WGSL shader layers and effects with parameter schemas, GPU particle systems.

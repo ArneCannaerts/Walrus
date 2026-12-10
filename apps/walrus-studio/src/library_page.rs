@@ -26,7 +26,7 @@ pub struct NewWidget {
 }
 
 impl NewWidget {
-    fn new() -> NewWidget {
+    pub fn new() -> NewWidget {
         let style = walrus_widgets::designs::Style::default();
         NewWidget {
             design: 0,
@@ -90,6 +90,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
     });
     new_widget_window(app, ui.ctx());
+    crate::editor_page::new_scene_window(app, ui.ctx());
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -118,8 +119,16 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         {
             add_paths(app, vec![folder]);
         }
+        if ui.button("New scene…").clicked() {
+            crate::editor_page::start_new_scene(app);
+        }
         if ui.button("New clock or widget…").clicked() {
             app.library_ui.new_widget = Some(NewWidget::new());
+        }
+        if ui.button("Import .walrus…").clicked()
+            && let Some(files) = rfd::FileDialog::new().add_filter("Walrus package", &["walrus"]).pick_files()
+        {
+            crate::editor_page::import_packages(app, files);
         }
         if ui.button("Refresh").clicked() {
             app.rescan();
@@ -193,6 +202,9 @@ fn item_card(app: &mut App, ui: &mut egui::Ui, item: &Item, width: f32, is_curre
         if ui.small_button("Set").clicked() || response.double_clicked() {
             set(app, item);
         }
+        if item.kind == Kind::Scene && ui.small_button("Edit").clicked() {
+            crate::editor_page::open(app, &item.path);
+        }
         ui.menu_button("...", |ui| {
             if ui.button("Show in folder").clicked() {
                 let folder =
@@ -228,31 +240,7 @@ fn new_widget_window(app: &mut App, ctx: &egui::Context) {
     let mut open = true;
     let mut create = false;
     egui::Window::new("New clock or widget").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
-        egui::ComboBox::from_label("Design").selected_text(catalogue[form.design].name()).show_ui(ui, |ui| {
-            for (i, d) in catalogue.iter().enumerate() {
-                ui.selectable_value(&mut form.design, i, d.name());
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Name");
-            ui.text_edit_singleline(&mut form.name);
-        });
-        ui.horizontal(|ui| {
-            ui.label("Text and hands");
-            ui.color_edit_button_srgba(&mut form.color);
-            ui.label("Accent");
-            ui.color_edit_button_srgba(&mut form.accent);
-        });
-        if matches!(catalogue[form.design], Design::Digital { .. } | Design::Stacked | Design::DateTile | Design::World { .. }) {
-            ui.checkbox(&mut form.hour12, "12-hour clock");
-        }
-        if matches!(catalogue[form.design], Design::Weather { .. }) {
-            ui.horizontal(|ui| {
-                ui.label("City");
-                ui.text_edit_singleline(&mut form.city);
-            });
-            ui.weak("The weather comes from Open-Meteo once every ten minutes, only while it is shown.");
-        }
+        widget_form(ui, &mut form);
         ui.weak("It is made as a scene in the library, drawn on a dark background that you can change in the editor later.");
         if ui.button("Create").clicked() {
             create = true;
@@ -274,6 +262,49 @@ fn new_widget_window(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// The design, name and style fields, shared by the library's and the editor's windows.
+pub fn widget_form(ui: &mut egui::Ui, form: &mut NewWidget) {
+    let catalogue = Design::catalogue();
+    egui::ComboBox::from_label("Design").selected_text(catalogue[form.design].name()).show_ui(ui, |ui| {
+        for (i, d) in catalogue.iter().enumerate() {
+            ui.selectable_value(&mut form.design, i, d.name());
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Name");
+        ui.text_edit_singleline(&mut form.name);
+    });
+    ui.horizontal(|ui| {
+        ui.label("Text and hands");
+        ui.color_edit_button_srgba(&mut form.color);
+        ui.label("Accent");
+        ui.color_edit_button_srgba(&mut form.accent);
+    });
+    if matches!(catalogue[form.design], Design::Digital { .. } | Design::Stacked | Design::DateTile | Design::World { .. }) {
+        ui.checkbox(&mut form.hour12, "12-hour clock");
+    }
+    if matches!(catalogue[form.design], Design::Weather { .. }) {
+        ui.horizontal(|ui| {
+            ui.label("City");
+            ui.text_edit_singleline(&mut form.city);
+        });
+        ui.weak("The weather comes from Open-Meteo once every ten minutes, only while it is shown.");
+    }
+}
+
+/// What the form describes.
+pub fn widget_spec(form: &NewWidget) -> (Design, Spec) {
+    let design = match Design::catalogue()[form.design].clone() {
+        Design::Weather { units, .. } => Design::Weather { city: form.city.trim().to_owned(), units },
+        other => other,
+    };
+    let mut spec = Spec::new(design.clone());
+    spec.style.color = from_color32(form.color);
+    spec.style.accent = from_color32(form.accent);
+    spec.style.hour12 = form.hour12;
+    (design, spec)
+}
+
 fn make_widget(app: &mut App, design: &Design, form: &NewWidget) -> Result<PathBuf, String> {
     let name = form.name.trim();
     let name = if name.is_empty() { design.name().to_owned() } else { name.to_owned() };
@@ -284,14 +315,7 @@ fn make_widget(app: &mut App, design: &Design, form: &NewWidget) -> Result<PathB
         folder = app.paths.library.join(format!("{} {n}", clean.trim()));
         n += 1;
     }
-    let design = match design.clone() {
-        Design::Weather { units, .. } => Design::Weather { city: form.city.trim().to_owned(), units },
-        other => other,
-    };
-    let mut spec = Spec::new(design);
-    spec.style.color = from_color32(form.color);
-    spec.style.accent = from_color32(form.accent);
-    spec.style.hour12 = form.hour12;
+    let (_, spec) = widget_spec(form);
     let mut doc = SceneDocument::new(1920, 1080);
     doc.canvas.background = walrus_core::Color::parse_hex("#101319").expect("a valid colour");
     insert(&spec, &doc, glam::Vec2::new(960.0, 540.0)).apply(&mut doc).map_err(|e| e.to_string())?;

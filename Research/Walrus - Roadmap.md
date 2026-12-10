@@ -66,6 +66,7 @@ flowchart LR
 - **Challenges:** live preview with the same engine; IPC robustness when host restarts.
 - **Dependencies:** M4, M5.
 - **Verified by:** end-to-end flows done by hand from a written checklist; IPC tests; studio closed = host memory unchanged.
+- **Status (2026-12-10):** built and pushed: `walrus-config` (settings, edit API, profiles, `[behavior]`), `walrus-ipc` + per-user named pipe, host honours battery / covered / max_fps and switches profile by connected monitors, studio with monitors map, library (thumbnails, drag and drop, new clock/widget), settings (behaviour, autostart, profiles, host control). Not yet: video thumbnails, categories, presets beyond the clock designs, live preview with the real engine (thumbnails use WARP). Deviations (eframe glow, WARP previews) are in ADR 0009. Hand checklist: `docs/manual-tests-m6.md`. Memory (release, 2026-12-10): host 200 MB private, unchanged with the studio open or closed; studio 101 MB while open.
 
 ## M7: Studio part 2, the editor
 - **Builds:** canvas with drag/rotate/scale gizmos, layer hierarchy with drag-and-drop, properties panel generated from schemas, mask editing on canvas, widget browser, undo/redo via commands, import/export `.walrus` packages, templates.

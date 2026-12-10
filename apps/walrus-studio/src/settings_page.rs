@@ -28,8 +28,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn behaviour(app: &mut App, ui: &mut egui::Ui) {
-    let mut b: Behavior = app.config.behavior.clone();
-    let before = b.clone();
+    let mut b: Behavior = app.config.behavior;
+    let before = b;
     card(ui, |ui| {
         ui.label(egui::RichText::new("When animated wallpapers pause").strong());
         ui.checkbox(&mut b.pause_when_covered, "While a window covers the wallpaper")

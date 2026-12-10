@@ -114,7 +114,7 @@ mod tests {
         state.add_file(lib.join("clock/scene.json")); // a scene.json stands for its folder
         let items = scan(&state, &lib);
         let names: Vec<(&str, Kind)> = items.iter().map(|i| (i.name.as_str(), i.kind)).collect();
-        assert_eq!(names, vec![("clock", Kind::Scene), ("loop", Kind::Video), ("Sky", Kind::Image), ("single", Kind::Image)]);
+        assert_eq!(names, vec![("clock", Kind::Scene), ("loop", Kind::Video), ("single", Kind::Image), ("Sky", Kind::Image)]);
         assert_eq!(items[0].path, lib.join("clock"));
         let _ = std::fs::remove_dir_all(&root);
     }

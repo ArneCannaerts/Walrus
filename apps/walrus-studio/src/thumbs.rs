@@ -204,7 +204,7 @@ impl Previewer {
             textures.push(Some((key, s.as_vec2())));
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        let text = scene.uses_text().then(|| self.fonts.as_mut()).flatten().map(RefCell::new);
+        let text = if scene.uses_text() { self.fonts.as_mut() } else { None }.map(RefCell::new);
         let resources = Loaded { scene, textures, text, live: RefCell::new(walrus_widgets::Preview::at(now as i64)), start: now };
         let view = View::fit(scene.canvas, size, FitMode::Cover, FocalPoint::CENTER);
         let mut snapshot = evaluate(scene, 1.0, &view, &resources).snapshot;
@@ -238,7 +238,7 @@ mod tests {
         let pixels = previewer.render(&scene, size).unwrap();
         assert_eq!(pixels.len(), (WIDTH * HEIGHT * 4) as usize);
         let background = [pixels[0], pixels[1], pixels[2]];
-        let different = pixels.chunks_exact(4).filter(|p| [p[0], p[1], p[2]] != background).count();
+        let different = pixels.as_chunks::<4>().0.iter().filter(|p| [p[0], p[1], p[2]] != background).count();
         assert!(different > 2000, "only {different} pixels differ from the background: the clock was not drawn");
         // A second scene reuses the same renderer.
         assert!(previewer.render(&scene, size).is_ok());

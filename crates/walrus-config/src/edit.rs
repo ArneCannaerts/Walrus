@@ -336,7 +336,6 @@ mod tests {
         );
         assert!(w[1].scene().is_some_and(|p| p.ends_with("clock")));
         // Clearing a monitor's own picture makes it inherit again.
-        let mut c = c;
         let b = monitor("Right", "IVM", 2, 0);
         c.set_source(&Target::Monitor(b), None).unwrap();
         assert!(c.monitors.is_empty(), "an entry that says nothing is not kept: {:?}", c.monitors);

@@ -77,8 +77,8 @@ fn desk_map(app: &mut App, ui: &mut egui::Ui, monitors: &[MonitorInfo]) {
     }
     let (min_x, min_y) =
         (monitors.iter().map(|m| m.desktop_rect.x).min().unwrap_or(0), monitors.iter().map(|m| m.desktop_rect.y).min().unwrap_or(0));
-    let max_x = monitors.iter().map(|m| m.desktop_rect.x + m.desktop_rect.width as i32).max().unwrap_or(1);
-    let max_y = monitors.iter().map(|m| m.desktop_rect.y + m.desktop_rect.height as i32).max().unwrap_or(1);
+    let max_x = monitors.iter().map(|m| m.desktop_rect.x + m.desktop_rect.width).max().unwrap_or(1);
+    let max_y = monitors.iter().map(|m| m.desktop_rect.y + m.desktop_rect.height).max().unwrap_or(1);
     let (w, h) = ((max_x - min_x).max(1) as f32, (max_y - min_y).max(1) as f32);
     let pad = 14.0;
     let scale = ((rect.width() - 2.0 * pad) / w).min((rect.height() - 2.0 * pad) / h);

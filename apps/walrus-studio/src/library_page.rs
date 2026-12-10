@@ -11,14 +11,9 @@ use walrus_config::edit::{Source, Target};
 use walrus_scene::SceneDocument;
 use walrus_widgets::designs::{Design, Spec, insert};
 
+#[derive(Default)]
 pub struct Fields {
     pub new_widget: Option<NewWidget>,
-}
-
-impl Default for Fields {
-    fn default() -> Self {
-        Fields { new_widget: None }
-    }
 }
 
 pub struct NewWidget {
@@ -98,8 +93,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
-    norm(a) == norm(b) || norm(&a.join("scene.json")) == norm(b)
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+        s.strip_suffix("\\scene.json").map(str::to_owned).unwrap_or(s)
+    };
+    norm(a) == norm(b)
 }
 
 fn toolbar(app: &mut App, ui: &mut egui::Ui) {

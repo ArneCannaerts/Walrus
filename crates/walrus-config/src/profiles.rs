@@ -130,7 +130,7 @@ mod tests {
         assert_eq!(all.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["By hand", "Docked"], "broken files are skipped");
         // Order of the monitors does not matter; a different set does not match.
         assert_eq!(matching(&all, &[b.clone(), a.clone()]).map(|p| p.name.as_str()), Some("Docked"));
-        assert!(matching(&all, &[a.clone()]).is_none());
+        assert!(matching(&all, std::slice::from_ref(&a)).is_none());
         assert!(matching(&all, &[a.clone(), b.clone(), c]).is_none());
         // A profile without monitors is never chosen by itself.
         assert!(matching(&all[..1], &[]).is_none());
